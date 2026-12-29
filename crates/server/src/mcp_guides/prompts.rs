@@ -17,7 +17,7 @@ pub const PROMPTS: &[PromptSpec] = &[
         body: "# MCP Studio End-to-End Agent Workflow & Coding Skill\n\n\
 Follow this exact sequence every time you connect to an MCP Studio workspace:\n\n\
 ## Tool Invocation Format (Grouped Mode & `tools.schema`)\n\
-- By default (`tool_list_mode = \"grouped\"`), `tools/list` publishes **11 domain group tools** (`group.workflow`, `group.plans`, `group.tickets`, `group.files`, `group.editor`, `group.symbols`, `group.knowledge`, `group.assets`, `group.jobs`, `group.git`, `group.github`) plus standalone `batch.exec`, `tools.schema`, and conditional `group.upstream`.\n\
+- By default (`tool_list_mode = \"grouped\"`), `tools/list` publishes **12 domain group tools** (`group.workflow`, `group.plans`, `group.tickets`, `group.files`, `group.editor`, `group.symbols`, `group.knowledge`, `group.assets`, `group.jobs`, `group.git`, `group.github`, `group.web`) plus standalone `batch.exec`, `tools.schema`, and conditional `group.upstream`.\n\
 - Invoke any tool through its owning group using `action` (canonical tool name) + `arguments` + `session_id`:\n\
   `{\"name\": \"group.workflow\", \"arguments\": {\"session_id\": null, \"action\": \"workflow.status\", \"arguments\": {}}}`\n\
 - Need exact field names or enums before calling? Call `tools.schema` on demand with `{\"session_id\": \"<uuid>\", \"tool\": \"ticket.create\"}` or `{\"session_id\": \"<uuid>\", \"group\": \"editor\"}`.\n\

@@ -51,6 +51,7 @@ mod tests;
 mod ticket_check;
 mod ticket_lifecycle;
 mod ticket_requests;
+mod web;
 mod workflow;
 
 pub type EscalatedEmergency = mcp_studio_storage::tickets::EscalatedEmergency;
@@ -167,6 +168,9 @@ pub struct ToolRuntime {
         Mutex<Option<(String, mcp_studio_core::proxy::SsrfPolicy)>>,
     #[cfg(test)]
     pub(crate) bypass_commit_parity_for_test: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(crate) web_test_env_override:
+        Mutex<Option<(mcp_studio_core::proxy::SsrfPolicy, Option<u64>)>>,
     /// Boot-time durable queue recovery policy & summary (F20: T-20.1).
     replay_policy: Mutex<mcp_studio_core::queue::ReplayPolicy>,
     boot_replay: Mutex<Option<BootReplaySummary>>,

@@ -221,7 +221,10 @@ impl ToolRuntime {
                         &job.args,
                     )
                     .await
-                } else if job.tool.starts_with("git.") || job.tool.starts_with("gh.") {
+                } else if job.tool.starts_with("git.")
+                    || job.tool.starts_with("gh.")
+                    || job.tool.starts_with("web.")
+                {
                     let rt = self.clone();
                     let ws_id = job.workspace_id.clone();
                     let tool = job.tool.clone();
@@ -237,7 +240,7 @@ impl ToolRuntime {
                         Ok(r) => r,
                         Err(e) => Err(ToolFailure::new(
                             "internal_error",
-                            format!("blocking git/gh worker failed: {e}"),
+                            format!("blocking git/gh/web worker failed: {e}"),
                         )),
                     }
                 } else {
@@ -410,7 +413,8 @@ impl ToolRuntime {
             }
         }
 
-        // Persist + admission.
+        // Persist + admission (`web.crawl` gets an 85_000 ms floor for its 70s crawl deadline).
+        let deadline_at = super::web::effective_deadline_at(&tool, now, self.timeout_ms);
         let call_row = repo::ToolCall {
             id: call_id.clone(),
             workspace_id: workspace_id.into(),
@@ -419,7 +423,7 @@ impl ToolRuntime {
             tool_name: tool.clone(),
             state: "queued".into(),
             idempotency_key,
-            deadline_at: Some(now + self.timeout_ms),
+            deadline_at: Some(deadline_at),
             created_at: now,
             started_at: None,
             finished_at: None,
@@ -463,7 +467,7 @@ impl ToolRuntime {
             session_id: session_id.map(str::to_string),
             ticket_id,
             args: tool_args,
-            deadline_at: now + self.timeout_ms,
+            deadline_at,
         };
         let queue = self
             .queue
@@ -759,6 +763,9 @@ impl ToolRuntime {
             "asset.list" | "asset.meta" | "asset.read" | "asset.extract" | "asset.video_frames"
             | "asset.copy" => {
                 return self.handle_asset_tool(workspace_id, tool, agent_id, session_id, args, now);
+            }
+            "web.fetch" | "web.crawl" => {
+                return self.handle_web_tool(tool, args);
             }
             "memory.list" | "memory.read" | "memory.write" | "memory.rename" | "memory.delete"
             | "memory.onboarding" => {

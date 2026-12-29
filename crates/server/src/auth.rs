@@ -104,7 +104,8 @@ pub fn required_scope(tool: &str) -> &'static str {
         | "profile.skip"
         | "profile.mark_audit_done"
         | "profile.defer_audit" => "tools:read",
-        "job.start" | "job.cancel" | "cmd.exec" | "cmd.kill" | "session.run_probe" => "tools:job",
+        "job.start" | "job.cancel" | "cmd.exec" | "cmd.kill" | "session.run_probe"
+        | "web.fetch" | "web.crawl" => "tools:job",
         "buffer.open"
         | "buffer.patch"
         | "buffer.preview"

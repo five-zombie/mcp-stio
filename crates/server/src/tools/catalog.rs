@@ -488,6 +488,14 @@ pub const TOOLS: &[ToolDef] = &[
         name: "agent_support.create_issue",
         description: "Create a GitHub issue on an allowlisted repository via the configured GitHub App bot identity (<app-slug>[bot]) with structured agent attribution metadata (gh:write, audited).",
     },
+    ToolDef {
+        name: "web.fetch",
+        description: "Fetch an external HTTP(S) URL purely in memory (GET/HEAD only, 10s deadline, text slice or raster image up to 1 MiB, public GitHub blob -> raw). Requires tools:job (note: tools:job also allows job.start/cmd.exec/session.run_probe). Not allowed inside batch.exec (F46).",
+    },
+    ToolDef {
+        name: "web.crawl",
+        description: "Crawl a same-origin website purely in memory via BFS (70s total deadline, min(10s, remaining) per request, default max_depth=2/max_pages=10, partial results on deadline). Requires tools:job (note: tools:job also allows job.start/cmd.exec/session.run_probe). Not allowed inside batch.exec (F46).",
+    },
 ];
 
 pub struct ToolDef {

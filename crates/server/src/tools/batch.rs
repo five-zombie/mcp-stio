@@ -85,6 +85,14 @@ impl ToolRuntime {
                     "nested batch.exec is not allowed",
                 ));
             }
+            if matches!(step_tool, "web.fetch" | "web.crawl") {
+                return Err(ToolFailure::new(
+                    "invalid_params",
+                    format!(
+                        "step {idx} tool '{step_tool}' cannot be invoked inside batch.exec; call it directly via group.web"
+                    ),
+                ));
+            }
             if step_tool.starts_with(super::groups::GROUP_PREFIX) {
                 return Err(ToolFailure::new(
                     "invalid_params",

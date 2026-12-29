@@ -200,6 +200,11 @@ pub const TOOL_GROUPS: &[ToolGroup] = &[
             "agent_support.create_issue",
         ],
     },
+    ToolGroup {
+        name: "group.web",
+        summary: "In-memory external HTTP(S) fetch and same-origin crawl (tools:job; not allowed in batch.exec).",
+        actions: &["web.fetch", "web.crawl"],
+    },
 ];
 
 const UPSTREAM_GROUP_SUMMARY: &str =
@@ -554,7 +559,7 @@ mod tests {
                 assert!(TOOLS.iter().any(|d| d.name == *a), "'{a}' is not in TOOLS");
             }
         }
-        assert_eq!(TOOL_GROUPS.len(), 11);
+        assert_eq!(TOOL_GROUPS.len(), 12);
         assert_eq!(seen.len(), TOOLS.len() - UNGROUPED_TOOLS.len());
         for t in UNGROUPED_TOOLS {
             assert!(TOOLS.iter().any(|d| d.name == *t), "'{t}' is not in TOOLS");
@@ -562,12 +567,12 @@ mod tests {
     }
 
     #[test]
-    fn grouped_list_with_full_scope_exposes_thirteen_tools() {
+    fn grouped_list_with_full_scope_exposes_fourteen_tools() {
         let rt = runtime();
         let ws = mcp_studio_storage::tickets::DEFAULT_WORKSPACE;
         let list = tools_list_json_grouped(&rt, ws, &all_scopes(), &[]);
         let n = names(&list);
-        assert_eq!(n.len(), 13, "{n:?}");
+        assert_eq!(n.len(), 14, "{n:?}");
         assert!(n.contains(&"batch.exec".to_string()));
         assert!(n.contains(&"tools.schema".to_string()));
         assert!(!n.contains(&UPSTREAM_GROUP.to_string()));
@@ -608,7 +613,7 @@ mod tests {
         let upstream =
             vec![json!({ "name": "docs.search", "description": "d", "inputSchema": {} })];
         let list = tools_list_json_grouped(&rt, ws, &all_scopes(), &upstream);
-        assert_eq!(names(&list).len(), 14);
+        assert_eq!(names(&list).len(), 15);
         assert_eq!(actions_of(&list, UPSTREAM_GROUP), vec!["docs.search"]);
     }
 

@@ -1,0 +1,922 @@
+//! In-memory HTTP `GET`/`HEAD` fetcher (`web.fetch`) with per-hop SSRF + DNS
+//! verification, public GitHub blob-to-raw mapping, bounded reads, RAM reservation,
+//! and native MCP image block encoding (`<= 1 MiB`).
+
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use mcp_studio_core::proxy::{MAX_REDIRECTS, ParsedUrl, SsrfPolicy};
+use mcp_studio_core::queue::ToolFailure;
+use mcp_studio_core::resources::ResourceGovernor;
+
+use crate::outbound::{OutboundError, verify_resolved_ips};
+use crate::tools::encode_base64_rfc4648;
+
+use super::media::{
+    ContentKind, ImageKind, classify_content_type, decode_text_bytes, read_capped_bytes,
+    slice_utf8_bytes, validate_image_payload,
+};
+use super::ram::{
+    WebRamGuard, WebRamLedger, reserve_web_ram_with_budget, reserve_web_ram_with_governor,
+};
+use super::url::{
+    normalize_github_blob_url_with_policy, resolve_redirect_url, same_origin, strip_url_fragment,
+    validate_url_with_policy,
+};
+use super::{
+    DEFAULT_TEXT_SLICE_BYTES, IMAGE_RAM_PEAK_FACTOR, MAX_FETCH_DEADLINE, MAX_TEXT_SLICE_BYTES,
+    MAX_WEB_IMAGE_BYTES, MAX_WEB_TEXT_BYTES, WebError,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FetchMethod {
+    Get,
+    Head,
+}
+
+impl FetchMethod {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            FetchMethod::Get => "GET",
+            FetchMethod::Head => "HEAD",
+        }
+    }
+
+    pub(super) fn parse(raw: Option<&str>) -> Result<Self, WebError> {
+        let Some(val) = raw else {
+            return Ok(FetchMethod::Get);
+        };
+        let norm = val.trim().to_ascii_uppercase();
+        match norm.as_str() {
+            "" | "GET" => Ok(FetchMethod::Get),
+            "HEAD" => Ok(FetchMethod::Head),
+            other => Err(WebError::InvalidParams(format!(
+                "unsupported HTTP method '{other}'; only GET and HEAD are allowed"
+            ))),
+        }
+    }
+}
+
+/// Execution context for HTTP fetches. Production always locks both `initial_policy`
+/// and `redirect_policy` to `SsrfPolicy::default()` (`allow_private_dev = false`).
+pub(super) struct FetchEnv<'a> {
+    pub(super) ledger: &'a WebRamLedger,
+    pub(super) governor: &'a ResourceGovernor,
+    initial_policy: SsrfPolicy,
+    redirect_policy: SsrfPolicy,
+    budget_override: Option<u64>,
+}
+
+impl<'a> FetchEnv<'a> {
+    pub(super) fn production(ledger: &'a WebRamLedger, governor: &'a ResourceGovernor) -> Self {
+        Self {
+            ledger,
+            governor,
+            initial_policy: SsrfPolicy::default(),
+            redirect_policy: SsrfPolicy::default(),
+            budget_override: None,
+        }
+    }
+
+    pub(super) fn initial_policy(&self) -> SsrfPolicy {
+        self.initial_policy
+    }
+
+    pub(super) fn redirect_policy(&self) -> SsrfPolicy {
+        self.redirect_policy
+    }
+
+    pub(super) fn reserve(&self, bytes: u64) -> Result<WebRamGuard<'a>, WebError> {
+        match self.budget_override {
+            Some(budget) => reserve_web_ram_with_budget(self.ledger, self.governor, bytes, budget),
+            None => reserve_web_ram_with_governor(self.ledger, self.governor, bytes),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(
+        ledger: &'a WebRamLedger,
+        governor: &'a ResourceGovernor,
+        initial_policy: SsrfPolicy,
+        redirect_policy: SsrfPolicy,
+        budget_override: Option<u64>,
+    ) -> Self {
+        Self {
+            ledger,
+            governor,
+            initial_policy,
+            redirect_policy,
+            budget_override,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum FetchBody {
+    Empty,
+    Text(String),
+    Image { kind: ImageKind, bytes: Vec<u8> },
+}
+
+#[derive(Debug)]
+pub(super) struct FetchResponse {
+    pub(super) requested_url: String,
+    pub(super) final_url: String,
+    pub(super) final_parsed: ParsedUrl,
+    pub(super) github_rewritten: bool,
+    pub(super) status: u16,
+    pub(super) content_type: String,
+    pub(super) content_length: Option<u64>,
+    pub(super) redirect_count: usize,
+    pub(super) body: FetchBody,
+}
+
+fn parse_content_length_value(raw: &str) -> Result<u64, WebError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(WebError::Io(
+            "invalid Content-Length header: expected non-negative ASCII digits".to_string(),
+        ));
+    }
+    trimmed
+        .parse::<u64>()
+        .map_err(|e| WebError::Io(format!("invalid Content-Length header: {e}")))
+}
+
+fn parse_content_length(resp: &ureq::Response) -> Result<Option<u64>, WebError> {
+    let values = resp.all("content-length");
+    match values.as_slice() {
+        [] => Ok(None),
+        [raw] => parse_content_length_value(raw).map(Some),
+        _ => Err(WebError::Io(
+            "invalid Content-Length header: multiple values are not allowed".to_string(),
+        )),
+    }
+}
+
+fn map_outbound_err(err: OutboundError) -> WebError {
+    match err {
+        OutboundError::UnsafeUrl(msg) => WebError::UnsafeUrl(msg),
+        other => WebError::Io(other.to_string()),
+    }
+}
+
+fn build_agent(timeout: Duration) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout(timeout)
+        .timeout_connect(timeout)
+        .timeout_read(timeout)
+        .timeout_write(timeout)
+        .redirects(0)
+        .build()
+}
+
+fn map_transport_err(err: ureq::Transport) -> WebError {
+    let detail = err
+        .message()
+        .map(str::to_string)
+        .unwrap_or_else(|| err.to_string());
+    let lower = detail.to_ascii_lowercase();
+    if matches!(err.kind(), ureq::ErrorKind::Io)
+        && (lower.contains("timed out") || lower.contains("timeout"))
+    {
+        WebError::Timeout(detail)
+    } else {
+        WebError::Io(detail)
+    }
+}
+
+fn is_empty_status(status: u16) -> bool {
+    matches!(status, 204 | 205 | 304) || (100..200).contains(&status)
+}
+
+fn check_deadline_remaining(
+    deadline_at: Instant,
+    max_request: Duration,
+) -> Result<Duration, WebError> {
+    let remaining = deadline_at.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(WebError::Timeout("request deadline exhausted".to_string()));
+    }
+    Ok(remaining.min(max_request))
+}
+
+/// Execute an SSRF-hardened `GET` or `HEAD` fetch within `deadline_at`.
+///
+/// Each hop validates URL syntax, SSRF policy, and resolved IPs before opening a socket.
+/// When `enforce_same_origin` is `Some(origin)`, any redirect leaving that origin fails
+/// closed with `WebError::CrossOriginRedirect`.
+/// When `allow_images` is `false` (used by `web.crawl`), raster image responses are
+/// rejected without downloading the body.
+pub(super) fn execute_fetch(
+    env: &FetchEnv<'_>,
+    raw_url: &str,
+    method: FetchMethod,
+    deadline_at: Instant,
+    max_per_request: Duration,
+    enforce_same_origin: Option<&ParsedUrl>,
+    allow_images: bool,
+) -> Result<FetchResponse, WebError> {
+    let requested_url = strip_url_fragment(raw_url).to_string();
+    let (mut current_url, github_rewritten) =
+        match normalize_github_blob_url_with_policy(&requested_url, env.initial_policy)? {
+            Some(raw_gh) => (raw_gh, true),
+            None => (requested_url.clone(), false),
+        };
+    let mut current_parsed = validate_url_with_policy(&current_url, env.initial_policy)?;
+    if let Some(origin) = enforce_same_origin
+        && !same_origin(origin, &current_parsed)
+    {
+        return Err(WebError::CrossOriginRedirect(current_url));
+    }
+
+    for hop in 0..=MAX_REDIRECTS {
+        let hop_timeout = check_deadline_remaining(deadline_at, max_per_request)?;
+        let active_policy = if hop == 0 {
+            env.initial_policy
+        } else {
+            env.redirect_policy
+        };
+        verify_resolved_ips(&current_parsed.host, current_parsed.port, active_policy)
+            .map_err(map_outbound_err)?;
+
+        let agent = build_agent(hop_timeout);
+        let req = match method {
+            FetchMethod::Get => agent.get(&current_url),
+            FetchMethod::Head => agent.head(&current_url),
+        }
+        .set("connection", "close");
+
+        let resp = match req.call() {
+            Ok(r) => r,
+            Err(ureq::Error::Status(_, r)) => r,
+            Err(ureq::Error::Transport(t)) => return Err(map_transport_err(t)),
+        };
+
+        let status = resp.status();
+        if (300..400).contains(&status)
+            && let Some(loc) = resp.header("location")
+        {
+            if hop == MAX_REDIRECTS {
+                return Err(WebError::TooManyRedirects);
+            }
+            let next_url = resolve_redirect_url(&current_parsed, loc);
+            let next_parsed = validate_url_with_policy(&next_url, env.redirect_policy)?;
+            if let Some(origin) = enforce_same_origin
+                && !same_origin(origin, &next_parsed)
+            {
+                return Err(WebError::CrossOriginRedirect(next_url));
+            }
+            current_url = next_url;
+            current_parsed = next_parsed;
+            continue;
+        }
+
+        let content_type = resp.header("content-type").unwrap_or("").trim().to_string();
+        let content_length = parse_content_length(&resp)?;
+        if method == FetchMethod::Head || is_empty_status(status) {
+            return Ok(FetchResponse {
+                requested_url,
+                final_url: current_url,
+                final_parsed: current_parsed,
+                github_rewritten,
+                status,
+                content_type,
+                content_length,
+                redirect_count: hop,
+                body: FetchBody::Empty,
+            });
+        }
+
+        let kind = classify_content_type(&content_type)?;
+        let body = match kind {
+            ContentKind::RasterImage => {
+                if !allow_images {
+                    return Err(WebError::UnsupportedContentType(content_type));
+                }
+                if let Some(len) = content_length
+                    && len > MAX_WEB_IMAGE_BYTES as u64
+                {
+                    return Err(WebError::ResponseTooLarge(MAX_WEB_IMAGE_BYTES));
+                }
+                let reserve_bytes =
+                    (MAX_WEB_IMAGE_BYTES as u64).saturating_mul(IMAGE_RAM_PEAK_FACTOR);
+                let _guard = env.reserve(reserve_bytes)?;
+                let bytes = read_capped_bytes(resp.into_reader(), MAX_WEB_IMAGE_BYTES)?;
+                let img_kind = validate_image_payload(&bytes)?;
+                FetchBody::Image {
+                    kind: img_kind,
+                    bytes,
+                }
+            }
+            ContentKind::Text => {
+                if let Some(len) = content_length
+                    && len > MAX_WEB_TEXT_BYTES as u64
+                {
+                    return Err(WebError::ResponseTooLarge(MAX_WEB_TEXT_BYTES));
+                }
+                let _guard = env.reserve(MAX_WEB_TEXT_BYTES as u64)?;
+                let bytes = read_capped_bytes(resp.into_reader(), MAX_WEB_TEXT_BYTES)?;
+                let text = decode_text_bytes(&bytes, &content_type)?;
+                drop(bytes);
+                FetchBody::Text(text)
+            }
+        };
+
+        return Ok(FetchResponse {
+            requested_url,
+            final_url: current_url,
+            final_parsed: current_parsed,
+            github_rewritten,
+            status,
+            content_type,
+            content_length,
+            redirect_count: hop,
+            body,
+        });
+    }
+
+    Err(WebError::TooManyRedirects)
+}
+
+pub(super) fn parse_slice_args(args: &Value) -> Result<(usize, usize), WebError> {
+    let offset_u64 = match args.get("offset") {
+        None | Some(Value::Null) => 0,
+        Some(v) => v.as_u64().ok_or_else(|| {
+            WebError::InvalidParams("offset must be a non-negative integer".into())
+        })?,
+    };
+    let offset = usize::try_from(offset_u64).unwrap_or(usize::MAX);
+    let limit_u64 = match args.get("limit") {
+        None | Some(Value::Null) => DEFAULT_TEXT_SLICE_BYTES as u64,
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| WebError::InvalidParams("limit must be a positive integer".into()))?,
+    };
+    let limit = usize::try_from(limit_u64)
+        .unwrap_or(MAX_TEXT_SLICE_BYTES)
+        .clamp(1, MAX_TEXT_SLICE_BYTES);
+    Ok((offset, limit))
+}
+
+pub(super) fn required_url_arg(args: &Value) -> Result<&str, WebError> {
+    let raw = args
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if raw.is_empty() {
+        return Err(WebError::InvalidParams("url is required".into()));
+    }
+    Ok(raw)
+}
+
+pub(super) fn handle_web_fetch(env: &FetchEnv<'_>, args: &Value) -> Result<Value, ToolFailure> {
+    let url = required_url_arg(args).map_err(|e| e.to_tool_failure())?;
+    let method = FetchMethod::parse(args.get("method").and_then(Value::as_str))
+        .map_err(|e| e.to_tool_failure())?;
+    let (offset, limit) = parse_slice_args(args).map_err(|e| e.to_tool_failure())?;
+    let deadline_at = Instant::now() + MAX_FETCH_DEADLINE;
+
+    let resp = execute_fetch(
+        env,
+        url,
+        method,
+        deadline_at,
+        MAX_FETCH_DEADLINE,
+        None,
+        true,
+    )
+    .map_err(|e| e.to_tool_failure())?;
+
+    let ok = (200..400).contains(&resp.status);
+    match resp.body {
+        FetchBody::Empty => Ok(json!({
+            "url": resp.requested_url,
+            "final_url": resp.final_url,
+            "github_rewritten": resp.github_rewritten,
+            "method": method.as_str(),
+            "status": resp.status,
+            "ok": ok,
+            "content_type": resp.content_type,
+            "content_length": resp.content_length,
+            "redirect_count": resp.redirect_count,
+            "mode": "empty",
+            "content": "",
+        })),
+        FetchBody::Text(text) => {
+            let (slice, actual_offset, total_bytes, truncated) =
+                slice_utf8_bytes(&text, offset, limit);
+            let mut payload = json!({
+                "url": resp.requested_url,
+                "final_url": resp.final_url,
+                "github_rewritten": resp.github_rewritten,
+                "method": method.as_str(),
+                "status": resp.status,
+                "ok": ok,
+                "content_type": resp.content_type,
+                "content_length": resp.content_length,
+                "redirect_count": resp.redirect_count,
+                "mode": "text",
+                "offset": actual_offset,
+                "limit": limit,
+                "total_bytes": total_bytes,
+                "truncated": truncated,
+                "content": slice,
+            });
+            if truncated && let Some(obj) = payload.as_object_mut() {
+                obj.insert(
+                    "next_offset".to_string(),
+                    json!(actual_offset + slice.len()),
+                );
+            }
+            drop(text);
+            Ok(payload)
+        }
+        FetchBody::Image { kind, bytes } => {
+            let size_bytes = bytes.len();
+            let b64 = encode_base64_rfc4648(&bytes);
+            drop(bytes);
+            let image_block = json!({
+                "type": "image",
+                "data": b64,
+                "mimeType": kind.mime_type(),
+            });
+            Ok(json!({
+                "url": resp.requested_url,
+                "final_url": resp.final_url,
+                "github_rewritten": resp.github_rewritten,
+                "method": method.as_str(),
+                "status": resp.status,
+                "ok": ok,
+                "content_type": resp.content_type,
+                "mime_type": kind.mime_type(),
+                "size_bytes": size_bytes,
+                "redirect_count": resp.redirect_count,
+                "mode": "image",
+                "__mcp_image_blocks": [image_block],
+            }))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
+
+    fn test_governor() -> ResourceGovernor {
+        let cfg = mcp_studio_core::resources::GovernorConfig {
+            min_ram_floor_bytes: 32 * 1024 * 1024,
+            max_cap_bytes: Some(64 * 1024 * 1024),
+            ..mcp_studio_core::resources::GovernorConfig::default()
+        };
+        ResourceGovernor::new(cfg).expect("valid test governor")
+    }
+
+    fn loopback_url(port: u16, path: &str) -> String {
+        let scheme = "http";
+        let host = "127.0.0.1";
+        format!("{scheme}://{host}:{port}{path}")
+    }
+
+    fn spawn_server<F>(
+        max_requests: usize,
+        handler: F,
+    ) -> (u16, Arc<AtomicUsize>, thread::JoinHandle<()>)
+    where
+        F: Fn(&str) -> (u16, &'static str, Vec<(&'static str, String)>, Vec<u8>) + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock listener");
+        let port = listener.local_addr().expect("local addr").port();
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_bg = Arc::clone(&count);
+        let handle = thread::spawn(move || {
+            for _ in 0..max_requests {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                count_bg.fetch_add(1, Ordering::SeqCst);
+                let mut req_buf = [0u8; 4096];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req_buf[..n]).into_owned();
+                let (status, reason, headers, body) = handler(&req_str);
+                let mut head = format!("HTTP/1.1 {status} {reason}\r\n");
+                let mut has_cl = false;
+                for (k, v) in headers {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        has_cl = true;
+                    }
+                    head.push_str(&format!("{k}: {v}\r\n"));
+                }
+                if !has_cl && !req_str.starts_with("HEAD ") {
+                    head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+                }
+                head.push_str("Connection: close\r\n\r\n");
+                let _ = stream.write_all(head.as_bytes());
+                if !req_str.starts_with("HEAD ") {
+                    let _ = stream.write_all(&body);
+                }
+                let _ = stream.flush();
+            }
+        });
+        (port, count, handle)
+    }
+
+    fn req_path(req: &str) -> &str {
+        req.lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap_or("/")
+    }
+
+    #[test]
+    fn web_fetch_supports_get_text_svg_pagination_and_head() {
+        let (port, _, handle) = spawn_server(4, |req| match req_path(req) {
+            "/doc" => (
+                200,
+                "OK",
+                vec![("Content-Type", "text/plain; charset=utf-8".into())],
+                b"0123456789abcdef".to_vec(),
+            ),
+            "/icon.svg" => (
+                200,
+                "OK",
+                vec![("Content-Type", "image/svg+xml".into())],
+                b"<svg><circle r=\"1\"/></svg>".to_vec(),
+            ),
+            _ => (
+                200,
+                "OK",
+                vec![
+                    ("Content-Type", "text/html".into()),
+                    ("Content-Length", "42".into()),
+                ],
+                Vec::new(),
+            ),
+        });
+
+        let ledger = WebRamLedger::new();
+        let gov = test_governor();
+        let dev = SsrfPolicy {
+            allow_private_dev: true,
+        };
+        let env = FetchEnv::for_test(&ledger, &gov, dev, dev, Some(16 * 1024 * 1024));
+
+        let page1 = handle_web_fetch(
+            &env,
+            &json!({ "url": loopback_url(port, "/doc"), "offset": 0, "limit": 6 }),
+        )
+        .expect("fetch page1");
+        assert_eq!(page1["mode"], "text");
+        assert_eq!(page1["content"], "012345");
+        assert_eq!(page1["truncated"], true);
+        assert_eq!(page1["next_offset"], 6);
+        assert_eq!(page1["total_bytes"], 16);
+
+        let page2 = handle_web_fetch(
+            &env,
+            &json!({ "url": loopback_url(port, "/doc"), "offset": 6, "limit": 100 }),
+        )
+        .expect("fetch page2");
+        assert_eq!(page2["content"], "6789abcdef");
+        assert_eq!(page2["truncated"], false);
+
+        let svg = handle_web_fetch(&env, &json!({ "url": loopback_url(port, "/icon.svg") }))
+            .expect("fetch svg as text");
+        assert_eq!(svg["mode"], "text");
+        assert_eq!(svg["content"], "<svg><circle r=\"1\"/></svg>");
+
+        let head = handle_web_fetch(
+            &env,
+            &json!({ "url": loopback_url(port, "/meta"), "method": "HEAD" }),
+        )
+        .expect("fetch head");
+        assert_eq!(head["mode"], "empty");
+        assert_eq!(head["method"], "HEAD");
+        assert_eq!(head["content_length"], 42);
+        assert_eq!(ledger.inflight_bytes(), 0);
+
+        handle.join().expect("server thread finished");
+    }
+
+    #[test]
+    fn web_fetch_follows_up_to_three_redirects_and_rejects_fourth() {
+        let (port, _, handle) = spawn_server(8, |req| match req_path(req) {
+            "/r0" => (302, "Found", vec![("Location", "r1".into())], Vec::new()),
+            "/r1" => (302, "Found", vec![("Location", "/r2".into())], Vec::new()),
+            "/r2" => (302, "Found", vec![("Location", "/r3".into())], Vec::new()),
+            "/r3" => (
+                200,
+                "OK",
+                vec![("Content-Type", "text/plain".into())],
+                b"reached hop 3".to_vec(),
+            ),
+            "/loop0" => (
+                302,
+                "Found",
+                vec![("Location", "/loop1".into())],
+                Vec::new(),
+            ),
+            "/loop1" => (
+                302,
+                "Found",
+                vec![("Location", "/loop2".into())],
+                Vec::new(),
+            ),
+            "/loop2" => (
+                302,
+                "Found",
+                vec![("Location", "/loop3".into())],
+                Vec::new(),
+            ),
+            _ => (
+                302,
+                "Found",
+                vec![("Location", "/loop4".into())],
+                Vec::new(),
+            ),
+        });
+
+        let ledger = WebRamLedger::new();
+        let gov = test_governor();
+        let dev = SsrfPolicy {
+            allow_private_dev: true,
+        };
+        let env = FetchEnv::for_test(&ledger, &gov, dev, dev, Some(16 * 1024 * 1024));
+
+        let ok = handle_web_fetch(&env, &json!({ "url": loopback_url(port, "/r0") }))
+            .expect("3 redirects allowed");
+        assert_eq!(ok["redirect_count"], 3);
+        assert_eq!(ok["content"], "reached hop 3");
+
+        let err = handle_web_fetch(&env, &json!({ "url": loopback_url(port, "/loop0") }))
+            .expect_err("4th redirect must fail");
+        assert_eq!(err.code, "too_many_redirects");
+        assert_eq!(ledger.inflight_bytes(), 0);
+
+        handle.join().expect("server thread finished");
+    }
+
+    #[test]
+    fn web_fetch_blocks_redirects_to_metadata_and_loopback() {
+        let secret_listener = TcpListener::bind("127.0.0.1:0").expect("bind secret listener");
+        let secret_port = secret_listener.local_addr().expect("secret addr").port();
+        secret_listener
+            .set_nonblocking(true)
+            .expect("set nonblocking");
+
+        let meta_loc = format!("{}://{}/latest/meta-data/", "http", "169.254.169.254");
+        let secret_loc = loopback_url(secret_port, "/secret");
+        let (port, _, handle) = spawn_server(2, move |req| match req_path(req) {
+            "/to-meta" => (
+                302,
+                "Found",
+                vec![("Location", meta_loc.clone())],
+                Vec::new(),
+            ),
+            _ => (
+                302,
+                "Found",
+                vec![("Location", secret_loc.clone())],
+                Vec::new(),
+            ),
+        });
+
+        let ledger = WebRamLedger::new();
+        let gov = test_governor();
+        let dev = SsrfPolicy {
+            allow_private_dev: true,
+        };
+
+        let meta_env = FetchEnv::for_test(&ledger, &gov, dev, dev, Some(16 * 1024 * 1024));
+        let err_meta =
+            handle_web_fetch(&meta_env, &json!({ "url": loopback_url(port, "/to-meta") }))
+                .expect_err("metadata redirect must always be blocked");
+        assert_eq!(err_meta.code, "unsafe_url");
+
+        let loopback_redirect_env = FetchEnv::for_test(
+            &ledger,
+            &gov,
+            dev,
+            SsrfPolicy::default(),
+            Some(16 * 1024 * 1024),
+        );
+        let err_loop = handle_web_fetch(
+            &loopback_redirect_env,
+            &json!({ "url": loopback_url(port, "/to-secret") }),
+        )
+        .expect_err("loopback redirect must be blocked under default policy");
+        assert_eq!(err_loop.code, "unsafe_url");
+        assert!(
+            secret_listener.accept().is_err(),
+            "secret loopback server must receive zero requests"
+        );
+
+        handle.join().expect("server thread finished");
+    }
+
+    #[test]
+    fn web_fetch_returns_native_image_block_and_rejects_spoof_or_oversize() {
+        let png = b"\x89PNG\r\n\x1a\nfake-png-body".to_vec();
+        let png_b64 = encode_base64_rfc4648(&png);
+        let big_body = vec![b'P'; MAX_WEB_IMAGE_BYTES + 1];
+        let (port, _, handle) = spawn_server(4, move |req| match req_path(req) {
+            "/ok.png" => (
+                200,
+                "OK",
+                vec![("Content-Type", "image/png".into())],
+                png.clone(),
+            ),
+            "/spoof.png" => (
+                200,
+                "OK",
+                vec![("Content-Type", "image/png".into())],
+                b"<svg></svg>".to_vec(),
+            ),
+            "/cl-big.png" => (
+                200,
+                "OK",
+                vec![
+                    ("Content-Type", "image/png".into()),
+                    ("Content-Length", (MAX_WEB_IMAGE_BYTES + 10).to_string()),
+                ],
+                Vec::new(),
+            ),
+            _ => (
+                200,
+                "OK",
+                vec![("Content-Type", "image/png".into())],
+                big_body.clone(),
+            ),
+        });
+
+        let ledger = WebRamLedger::new();
+        let gov = test_governor();
+        let dev = SsrfPolicy {
+            allow_private_dev: true,
+        };
+        let env = FetchEnv::for_test(&ledger, &gov, dev, dev, Some(16 * 1024 * 1024));
+
+        let ok = handle_web_fetch(&env, &json!({ "url": loopback_url(port, "/ok.png") }))
+            .expect("valid png fetch");
+        assert_eq!(ok["mode"], "image");
+        assert_eq!(ok["mime_type"], "image/png");
+        assert_eq!(ok["__mcp_image_blocks"][0]["type"], "image");
+        assert_eq!(ok["__mcp_image_blocks"][0]["mimeType"], "image/png");
+        assert_eq!(ok["__mcp_image_blocks"][0]["data"], png_b64);
+
+        let spoof = handle_web_fetch(&env, &json!({ "url": loopback_url(port, "/spoof.png") }))
+            .expect_err("spoofed png must fail");
+        assert_eq!(spoof.code, "invalid_image");
+
+        let cl_big = handle_web_fetch(&env, &json!({ "url": loopback_url(port, "/cl-big.png") }))
+            .expect_err("oversized content-length must fail");
+        assert_eq!(cl_big.code, "response_too_large");
+
+        let stream_big = handle_web_fetch(
+            &env,
+            &json!({ "url": loopback_url(port, "/stream-big.png") }),
+        )
+        .expect_err("oversized image stream must fail");
+        assert_eq!(stream_big.code, "response_too_large");
+        assert_eq!(ledger.inflight_bytes(), 0);
+
+        handle.join().expect("server thread finished");
+    }
+
+    #[test]
+    fn web_fetch_rejects_disallowed_methods_and_reports_memory_pressure() {
+        let ledger = WebRamLedger::new();
+        let gov = test_governor();
+        let dev = SsrfPolicy {
+            allow_private_dev: true,
+        };
+        let env = FetchEnv::for_test(&ledger, &gov, dev, dev, Some(128));
+
+        let bad_method = handle_web_fetch(
+            &env,
+            &json!({ "url": "https://example.test/", "method": "POST" }),
+        )
+        .expect_err("POST must be rejected");
+        assert_eq!(bad_method.code, "invalid_params");
+
+        let (port, _, handle) = spawn_server(1, |_| {
+            (
+                200,
+                "OK",
+                vec![("Content-Type", "text/plain".into())],
+                b"hello".to_vec(),
+            )
+        });
+        let pressure = handle_web_fetch(&env, &json!({ "url": loopback_url(port, "/hello") }))
+            .expect_err("tiny budget must trigger memory_pressure");
+        assert_eq!(pressure.code, "memory_pressure");
+        assert!(pressure.retry_after_ms.is_some());
+        assert_eq!(ledger.inflight_bytes(), 0);
+
+        handle.join().expect("server thread finished");
+    }
+
+    #[test]
+    fn parse_content_length_value_accepts_digits_and_rejects_malformed_values() {
+        assert_eq!(parse_content_length_value("0"), Ok(0));
+        assert_eq!(parse_content_length_value("  42  "), Ok(42));
+        let max_str = u64::MAX.to_string();
+        assert_eq!(parse_content_length_value(&max_str), Ok(u64::MAX));
+
+        for bad in [
+            "",
+            "   ",
+            "abc",
+            "+42",
+            "-1",
+            "12, 12",
+            "18446744073709551616",
+        ] {
+            let err = parse_content_length_value(bad)
+                .expect_err("malformed Content-Length must fail closed");
+            assert_eq!(err.code(), "io_error", "raw={bad:?}");
+        }
+    }
+
+    #[test]
+    fn web_fetch_rejects_invalid_and_duplicate_content_length_fail_closed() {
+        let (port, _, handle) = spawn_server(4, |req| match req_path(req) {
+            "/head-bad" => (
+                200,
+                "OK",
+                vec![
+                    ("Content-Type", "text/html".into()),
+                    ("Content-Length", "not-a-number".into()),
+                ],
+                Vec::new(),
+            ),
+            "/get-bad" => (
+                200,
+                "OK",
+                vec![
+                    ("Content-Type", "text/plain".into()),
+                    ("Content-Length", "+42".into()),
+                ],
+                b"hello".to_vec(),
+            ),
+            "/head-dup" => (
+                200,
+                "OK",
+                vec![
+                    ("Content-Type", "text/html".into()),
+                    ("Content-Length", "10".into()),
+                    ("Content-Length", "20".into()),
+                ],
+                Vec::new(),
+            ),
+            _ => (
+                200,
+                "OK",
+                vec![("Content-Type", "text/html".into())],
+                Vec::new(),
+            ),
+        });
+
+        let ledger = WebRamLedger::new();
+        let gov = test_governor();
+        let dev = SsrfPolicy {
+            allow_private_dev: true,
+        };
+        let env = FetchEnv::for_test(&ledger, &gov, dev, dev, Some(16 * 1024 * 1024));
+
+        for (path, method) in [
+            ("/head-bad", "HEAD"),
+            ("/get-bad", "GET"),
+            ("/head-dup", "HEAD"),
+        ] {
+            let err = handle_web_fetch(
+                &env,
+                &json!({ "url": loopback_url(port, path), "method": method }),
+            )
+            .expect_err("invalid Content-Length must fail closed");
+            assert_eq!(err.code, "io_error", "path={path}, method={method}");
+            assert!(
+                err.message.contains("Content-Length"),
+                "unexpected error message for {path}: {}",
+                err.message
+            );
+        }
+
+        let absent = handle_web_fetch(
+            &env,
+            &json!({ "url": loopback_url(port, "/head-absent"), "method": "HEAD" }),
+        )
+        .expect("absent Content-Length on HEAD remains allowed");
+        assert!(absent["content_length"].is_null());
+        assert_eq!(ledger.inflight_bytes(), 0);
+
+        handle.join().expect("server thread finished");
+    }
+}

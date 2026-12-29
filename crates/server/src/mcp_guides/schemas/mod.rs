@@ -5,6 +5,7 @@ mod helpers;
 mod knowledge_asset;
 mod runtime_git;
 mod ticket_dispute;
+mod web;
 mod workflow_plan;
 
 use serde_json::Value;
@@ -26,6 +27,9 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
         return s;
     }
     if let Some(s) = runtime_git::schema_for(tool, session_prop.clone()) {
+        return s;
+    }
+    if let Some(s) = web::schema_for(tool, session_prop.clone()) {
         return s;
     }
     schema_with(session_prop, vec![], &[])

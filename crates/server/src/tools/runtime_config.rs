@@ -102,6 +102,8 @@ impl ToolRuntime {
             github_api_test_endpoint: Mutex::new(None),
             #[cfg(test)]
             bypass_commit_parity_for_test: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            web_test_env_override: Mutex::new(None),
             replay_policy: Mutex::new(mcp_studio_core::queue::ReplayPolicy::None),
             boot_replay: Mutex::new(None),
             queue: OnceLock::new(),

@@ -3463,7 +3463,7 @@ async fn mcp_tool_groups_g1_g4a_e2e_security_parity_and_modes() {
             }
         };
 
-    // 1. Default grouped mode with full scope returns exactly 13 built-in tools
+    // 1. Default grouped mode with full scope returns exactly 14 built-in tools
     let list_full = rpc(
         full_token.clone(),
         full_sid_hdr.clone(),
@@ -3477,7 +3477,7 @@ async fn mcp_tool_groups_g1_g4a_e2e_security_parity_and_modes() {
         .as_array()
         .unwrap()
         .clone();
-    assert_eq!(full_tools.len(), 13);
+    assert_eq!(full_tools.len(), 14);
 
     // 2. Limited scope (tools:read + tickets:read) sees only read actions in group.tickets and hides group.git/group.editor
     let list_lim = rpc(
@@ -3512,7 +3512,7 @@ async fn mcp_tool_groups_g1_g4a_e2e_security_parity_and_modes() {
     assert!(lim_ticket_actions.contains(&"ticket.list"));
     assert!(!lim_ticket_actions.contains(&"ticket.claim"));
 
-    // 3. Flat mode exposes all canonical tools; switching back restores 13
+    // 3. Flat mode exposes all canonical tools; switching back restores 14
     {
         let conn = mcp_studio_core::lock(&state.runtime.db);
         mcp_studio_storage::workspaces::update(
@@ -6714,4 +6714,432 @@ async fn t_44_8_initialize_instructions_include_workspace_gates_summary() {
     assert!(instr.contains("syntax_preflight"), "{instr}");
 
     mcp_studio_core::remove_temp_dir(&dir);
+}
+
+#[tokio::test]
+async fn f46_web_tools_e2e_trace_one_mib_image_and_memory_pressure() {
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let proj_dir = std::env::temp_dir().join(format!(
+        "mcp-studio-f46-proj-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let raw_assets_dir = proj_dir.join(".knowledges").join("raw-assets");
+    std::fs::create_dir_all(&raw_assets_dir).unwrap();
+
+    // Build an exact 1 MiB valid PNG payload (header + deterministic bytes).
+    let mut one_mib_png = vec![0x42u8; 1_048_576];
+    one_mib_png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+    let expected_b64 = crate::tools::encode_base64_rfc4648(&one_mib_png);
+    assert_eq!(expected_b64.len(), 1_398_104);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_bg = Arc::clone(&shutdown);
+    let png_bg = one_mib_png.clone();
+    let server_handle = std::thread::spawn(move || {
+        while !shutdown_bg.load(Ordering::Acquire) {
+            let (mut stream, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            if stream.set_nonblocking(false).is_err() {
+                continue;
+            }
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut req_buf = [0u8; 4096];
+            let n = stream.read(&mut req_buf).unwrap_or(0);
+            let req_str = String::from_utf8_lossy(&req_buf[..n]);
+            let path = req_str
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let (ct, body): (&str, Vec<u8>) = match path {
+                "/full.png" => ("image/png", png_bg.clone()),
+                "/page" => (
+                    "text/html; charset=utf-8",
+                    b"<html><body><p>hello f46</p></body></html>".to_vec(),
+                ),
+                _ => ("text/plain; charset=utf-8", b"ok".to_vec()),
+            };
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&body);
+            let _ = stream.flush();
+        }
+    });
+
+    let (state, job_token) = bearer_state(&["tools:read", "tools:job"]);
+    let limited_token = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        mcp_studio_storage::workspaces::update(
+            conn.conn(),
+            auth::default_workspace(),
+            &mcp_studio_storage::workspaces::WorkspacePatch {
+                project_dir: Some(proj_dir.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            now_ms(),
+        )
+        .unwrap();
+        mcp_studio_storage::auth::create_token(
+            conn.conn(),
+            auth::default_workspace(),
+            &["tools:read".to_string(), "virtual:write".to_string()],
+            None,
+            1,
+            &state.runtime.token_pepper,
+        )
+        .unwrap()
+        .plaintext
+    };
+    state.runtime.start_queue();
+
+    // Production router wrapped with trace_mcp_http (MAX_TRACE_RESPONSE_CAPTURE = 2 MiB).
+    let app = mcp_app_for_workspace(auth::default_workspace().to_string(), state.clone());
+    let rpc = |token: String,
+               sid_hdr: Option<String>,
+               id: u64,
+               method: &str,
+               params: serde_json::Value| {
+        let app = app.clone();
+        let method = method.to_string();
+        async move {
+            let mut b = Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header("host", HOST)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"));
+            if let Some(s) = sid_hdr {
+                b = b.header(mcp::SESSION_HEADER, s);
+            }
+            let payload = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            });
+            app.oneshot(b.body(Body::from(payload.to_string())).unwrap())
+                .await
+                .unwrap()
+        }
+    };
+
+    let init_res = rpc(
+        job_token.clone(),
+        None,
+        1,
+        "initialize",
+        serde_json::json!({
+            "protocolVersion": mcp::PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": { "name": "f46-test", "version": "1.0" }
+        }),
+    )
+    .await;
+    assert_eq!(init_res.status(), StatusCode::OK);
+    let job_sid_hdr = init_res
+        .headers()
+        .get(mcp::SESSION_HEADER)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let init_body = json_body(init_res).await;
+    let instr = init_body["result"]["instructions"].as_str().unwrap_or("");
+    assert!(instr.contains("12 domain group facades"), "{instr}");
+    assert!(instr.contains("group.web"), "{instr}");
+
+    // 1. tools.schema for group.web, web.fetch, and web.crawl reports required_scope = tools:job.
+    let grp_schema_res = rpc(
+        job_token.clone(),
+        Some(job_sid_hdr.clone()),
+        2,
+        "tools/call",
+        serde_json::json!({
+            "name": "tools.schema",
+            "arguments": { "session_id": serde_json::Value::Null, "group": "web" }
+        }),
+    )
+    .await;
+    assert_eq!(grp_schema_res.status(), StatusCode::OK);
+    let grp_schema_env = json_body(grp_schema_res).await;
+    let body_sid = grp_schema_env["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let grp_schema: serde_json::Value = serde_json::from_str(
+        grp_schema_env["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(grp_schema["group"], "group.web");
+    let schema_tools = grp_schema["tools"].as_array().unwrap();
+    assert_eq!(schema_tools.len(), 2);
+    for t in schema_tools {
+        assert_eq!(t["required_scope"], "tools:job");
+    }
+
+    for (req_id, tool_name, expected_props) in [
+        (3, "web.fetch", vec!["url", "method", "offset", "limit"]),
+        (
+            4,
+            "web.crawl",
+            vec!["url", "max_depth", "max_pages", "offset", "limit"],
+        ),
+    ] {
+        let res = rpc(
+            job_token.clone(),
+            Some(job_sid_hdr.clone()),
+            req_id,
+            "tools/call",
+            serde_json::json!({
+                "name": "tools.schema",
+                "arguments": { "session_id": body_sid, "tool": tool_name }
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let env = json_body(res).await;
+        let parsed: serde_json::Value =
+            serde_json::from_str(env["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["name"], tool_name);
+        assert_eq!(parsed["required_scope"], "tools:job");
+        let props = parsed["inputSchema"]["properties"].as_object().unwrap();
+        for p in expected_props {
+            assert!(props.contains_key(p), "tool={tool_name} missing prop={p}");
+        }
+    }
+
+    // virtual:write without tools:job is denied schema lookup for web.fetch and group.web.
+    let lim_init = rpc(
+        limited_token.clone(),
+        None,
+        5,
+        "initialize",
+        serde_json::json!({ "protocolVersion": mcp::PROTOCOL_VERSION }),
+    )
+    .await;
+    let lim_sid_hdr = lim_init
+        .headers()
+        .get(mcp::SESSION_HEADER)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let lim_denied = rpc(
+        limited_token.clone(),
+        Some(lim_sid_hdr),
+        6,
+        "tools/call",
+        serde_json::json!({
+            "name": "tools.schema",
+            "arguments": { "session_id": serde_json::Value::Null, "tool": "web.fetch" }
+        }),
+    )
+    .await;
+    assert_eq!(lim_denied.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        json_body(lim_denied).await["error"]["data"]["code"],
+        "tool_denied"
+    );
+
+    // 2. batch.exec rejects web.fetch explicitly.
+    let batch_res = rpc(
+        job_token.clone(),
+        Some(job_sid_hdr.clone()),
+        7,
+        "tools/call",
+        serde_json::json!({
+            "name": "batch.exec",
+            "arguments": {
+                "session_id": body_sid,
+                "steps": [{ "name": "web.fetch", "arguments": { "url": "https://example.test/" } }]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(batch_res.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(batch_res).await["error"]["data"]["code"],
+        "invalid_params"
+    );
+
+    // Snapshot project_dir before running fetch/crawl calls.
+    fn collect_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for ent in entries.flatten() {
+                    let p = ent.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+    let files_before = collect_files(&proj_dir);
+    assert!(files_before.is_empty());
+
+    let scheme = "http";
+    let loopback_host = "127.0.0.1";
+    let png_url = format!("{scheme}://{loopback_host}:{port}/full.png");
+    let page_url = format!("{scheme}://{loopback_host}:{port}/page");
+
+    // 3. Default production SSRF policy (no override) blocks loopback.
+    let ssrf_res = rpc(
+        job_token.clone(),
+        Some(job_sid_hdr.clone()),
+        8,
+        "tools/call",
+        serde_json::json!({
+            "name": "group.web",
+            "arguments": {
+                "session_id": body_sid,
+                "action": "web.fetch",
+                "arguments": { "url": page_url }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(ssrf_res.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(ssrf_res).await["error"]["data"]["code"],
+        "unsafe_url"
+    );
+
+    // 4. Full 1 MiB PNG survives trace_mcp_http (MAX_TRACE_RESPONSE_CAPTURE = 2 MiB) intact.
+    {
+        let dev = mcp_studio_core::proxy::SsrfPolicy {
+            allow_private_dev: true,
+        };
+        *mcp_studio_core::lock(&state.runtime.web_test_env_override) =
+            Some((dev, Some(16 * 1024 * 1024)));
+    }
+    let img_res = rpc(
+        job_token.clone(),
+        Some(job_sid_hdr.clone()),
+        9,
+        "tools/call",
+        serde_json::json!({
+            "name": "group.web",
+            "arguments": {
+                "session_id": body_sid,
+                "action": "web.fetch",
+                "arguments": { "url": png_url }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(img_res.status(), StatusCode::OK);
+    let raw_bytes = img_res.into_body().collect().await.unwrap().to_bytes();
+    assert!(
+        !raw_bytes.is_empty(),
+        "trace_mcp_http must not strip a 1 MiB image response to empty body"
+    );
+    assert!(
+        raw_bytes.len() < 2 * 1024 * 1024,
+        "1 MiB PNG MCP envelope must stay under 2 MiB capture limit (got {} bytes)",
+        raw_bytes.len()
+    );
+    let img_json: serde_json::Value = serde_json::from_slice(&raw_bytes).unwrap();
+    let content = img_json["result"]["content"].as_array().unwrap();
+    assert_eq!(content[1]["type"], "image");
+    assert_eq!(content[1]["mimeType"], "image/png");
+    assert_eq!(content[1]["data"].as_str().unwrap(), expected_b64);
+
+    // 5. Same-origin web.crawl returns HTML content cleanly with zero files written.
+    let crawl_res = rpc(
+        job_token.clone(),
+        Some(job_sid_hdr.clone()),
+        10,
+        "tools/call",
+        serde_json::json!({
+            "name": "group.web",
+            "arguments": {
+                "session_id": body_sid,
+                "action": "web.crawl",
+                "arguments": { "url": page_url, "max_depth": 1, "max_pages": 2 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(crawl_res.status(), StatusCode::OK);
+    let crawl_env = json_body(crawl_res).await;
+    let crawl_payload: serde_json::Value =
+        serde_json::from_str(crawl_env["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(crawl_payload["pages_fetched"], 1);
+    assert_eq!(crawl_payload["stopped_reason"], "completed");
+
+    // 6. memory_pressure surfaces HTTP 503 with Retry-After header.
+    {
+        let dev = mcp_studio_core::proxy::SsrfPolicy {
+            allow_private_dev: true,
+        };
+        *mcp_studio_core::lock(&state.runtime.web_test_env_override) = Some((dev, Some(128)));
+    }
+    let mp_res = rpc(
+        job_token.clone(),
+        Some(job_sid_hdr.clone()),
+        11,
+        "tools/call",
+        serde_json::json!({
+            "name": "group.web",
+            "arguments": {
+                "session_id": body_sid,
+                "action": "web.fetch",
+                "arguments": { "url": page_url }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(mp_res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let retry_after: u64 = mp_res
+        .headers()
+        .get(axum::http::header::RETRY_AFTER)
+        .expect("Retry-After header must be present on 503 memory_pressure")
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(retry_after >= 1, "Retry-After={retry_after}");
+    let mp_json = json_body(mp_res).await;
+    assert_eq!(mp_json["error"]["data"]["code"], "memory_pressure");
+    assert!(mp_json["error"]["data"]["retry_after_ms"].is_u64());
+
+    // 7. Zero files written to project_dir or raw-assets/.
+    let files_after = collect_files(&proj_dir);
+    assert_eq!(
+        files_after, files_before,
+        "web tools must never write files to project_dir"
+    );
+
+    shutdown.store(true, Ordering::Release);
+    server_handle.join().expect("mock server thread finished");
+    mcp_studio_core::remove_temp_dir(&proj_dir);
 }
