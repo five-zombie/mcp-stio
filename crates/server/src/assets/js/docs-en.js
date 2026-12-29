@@ -494,7 +494,7 @@ window.MCP_STUDIO_DOCS_I18N.en = {
           blocks: [
             {
               type: "p",
-              text: "By default (`tool_list_mode: \"grouped\"`), `tools/list` exposes **13 built-in tools**—11 domain group facades (`group.*`), `batch.exec`, and `tools.schema`—plus conditional `group.upstream` when upstream MCP servers are connected. This shrinks `tools/list` by ~88% compared to listing all 112 tools individually while keeping 100% of capabilities callable.",
+              text: "By default (`tool_list_mode: \"grouped\"`), `tools/list` exposes **14 built-in tools**—12 domain group facades (`group.*`), `batch.exec`, and `tools.schema`—plus conditional `group.upstream` when upstream MCP servers are connected. This shrinks `tools/list` by ~88% compared to listing all 116 tools individually while keeping 100% of capabilities callable.",
             },
             {
               type: "table",
@@ -511,6 +511,7 @@ window.MCP_STUDIO_DOCS_I18N.en = {
                 ["group.jobs", "Background jobs & command aliases", "`job.*`, `cmd.*`"],
                 ["group.git", "Local workspace Git operations", "`git.*`"],
                 ["group.github", "GitHub Actions, PRs & Agent Support Bot", "`gh.*`, `agent_support.create_issue`"],
+                ["group.web", "In-memory external HTTP(S) fetch & crawl (`tools:job`; no `batch.exec`)", "`web.fetch`, `web.crawl`"],
                 ["batch.exec", "Multi-step pipeline", "Runs canonical tool names sequentially (rejects nested `group.*`)."],
                 ["tools.schema", "On-demand schema lookup", "Returns exact `inputSchema` & `required_scope` for one `tool` or one `group`."],
                 ["group.upstream", "Connected upstream MCP tools (conditional)", "Appears only when workspace has >= 1 permitted `<upstream>.<tool>`."],
@@ -708,7 +709,7 @@ window.MCP_STUDIO_DOCS_I18N.en = {
                 ["virtual:write", "Virtual buffer & AST mutations (`buffer.*`, `symbol.replace/insert/rename/delete/transform`, `virtual.merge`). Inherits `tools:read`."],
                 ["tickets:read / tickets:write", "Inspect task board & plans (`tickets:read`) vs claim, transition, request, or promote tickets (`tickets:write`)."],
                 ["knowledges:read / knowledges:write", "Read `.knowledges/` & memories (`knowledges:read`) vs scaffold or write docs/memories (`knowledges:write` + session delegation)."],
-                ["tools:job & cmd:<alias>", "Execute background commands (`job.start`, `cmd.exec`, `cmd.kill`). Requires matching `cmd:<alias>` scope for workspace commands."],
+                ["tools:job & cmd:<alias>", "Execute background commands (`job.start`, `cmd.exec`, `cmd.kill`, `session.run_probe`) and in-memory outbound web tools (`web.fetch`, `web.crawl`). Requires matching `cmd:<alias>` scope for workspace commands."],
                 ["git:read / git:write / gh:read / gh:write", "Structured Git status/diff/commit/push, GitHub Actions/PR tools, and `agent_support.create_issue` bot issue reporting with destructive-flag blocks."],
                 ["proxy:write", "Invoke non-read-only tools on connected upstream MCP servers."],
               ],

@@ -494,7 +494,7 @@ window.MCP_STUDIO_DOCS_I18N.id = {
           blocks: [
             {
               type: "p",
-              text: "Secara default (`tool_list_mode: \"grouped\"`), `tools/list` hanya mempublikasikan **13 tool bawaan**—11 facade group per domain (`group.*`), `batch.exec`, dan `tools.schema`—serta `group.upstream` secara kondisional bila workspace memiliki upstream MCP aktif. Ukuran `tools/list` turun ~88% dibanding daftar datar 112 tool, sementara 100% kapabilitas tetap dapat dipakai penuh.",
+              text: "Secara default (`tool_list_mode: \"grouped\"`), `tools/list` hanya mempublikasikan **14 tool bawaan**—12 facade group per domain (`group.*`), `batch.exec`, dan `tools.schema`—serta `group.upstream` secara kondisional bila workspace memiliki upstream MCP aktif. Ukuran `tools/list` turun ~88% dibanding daftar datar 116 tool, sementara 100% kapabilitas tetap dapat dipakai penuh.",
             },
             {
               type: "table",
@@ -511,6 +511,7 @@ window.MCP_STUDIO_DOCS_I18N.id = {
                 ["group.jobs", "Background job & alias perintah", "`job.*`, `cmd.*`"],
                 ["group.git", "Operasi Git lokal workspace", "`git.*`"],
                 ["group.github", "GitHub Actions, PR & Agent Support Bot", "`gh.*`, `agent_support.create_issue`"],
+                ["group.web", "Fetch & crawl HTTP(S) eksternal in-memory (`tools:job`; tanpa `batch.exec`)", "`web.fetch`, `web.crawl`"],
                 ["batch.exec", "Pipeline multi-langkah", "Menjalankan nama tool kanonis secara berurutan (menolak `group.*` bersarang)."],
                 ["tools.schema", "Inspeksi schema on-demand", "Mengembalikan `inputSchema` & `required_scope` lengkap untuk satu `tool` atau satu `group`."],
                 ["group.upstream", "Tool upstream MCP (kondisional)", "Hanya muncul jika workspace memiliki >= 1 `<upstream>.<tool>` yang diizinkan."],
@@ -708,7 +709,7 @@ window.MCP_STUDIO_DOCS_I18N.id = {
                 ["virtual:write", "Mutasi buffer virtual & AST (`buffer.*`, `symbol.replace/insert/rename/delete/transform`, `virtual.merge`). Mewarisi `tools:read`."],
                 ["tickets:read / tickets:write", "Melihat task board & plan (`tickets:read`) vs mengklaim, mengubah status, mengajukan, atau mempromosikan tiket (`tickets:write`)."],
                 ["knowledges:read / knowledges:write", "Membaca `.knowledges/` & memori (`knowledges:read`) vs membuat kerangka atau menulis dokumen/memori (`knowledges:write` + delegasi sesi)."],
-                ["tools:job & cmd:<alias>", "Menjalankan perintah latar belakang (`job.start`, `cmd.exec`, `cmd.kill`). Memerlukan scope `cmd:<alias>` yang sesuai untuk perintah workspace."],
+                ["tools:job & cmd:<alias>", "Menjalankan perintah latar belakang (`job.start`, `cmd.exec`, `cmd.kill`, `session.run_probe`) serta tool web keluar in-memory (`web.fetch`, `web.crawl`). Memerlukan scope `cmd:<alias>` yang sesuai untuk perintah workspace."],
                 ["git:read / git:write / gh:read / gh:write", "Tool Git (status/diff/commit/push), GitHub Actions/PR terstruktur, serta `agent_support.create_issue` untuk pelaporan issue bot dengan pemblokiran flag destruktif."],
                 ["proxy:write", "Memanggil tool non-read-only pada server MCP upstream yang terhubung."],
               ],
