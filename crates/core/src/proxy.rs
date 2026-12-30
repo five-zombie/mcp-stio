@@ -172,7 +172,7 @@ fn check_ipv4(ip: Ipv4Addr, policy: SsrfPolicy) -> Result<(), SsrfError> {
     if o == [100, 100, 100, 200] {
         return Err(SsrfError::BlockedIp("cloud metadata"));
     }
-    if ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() {
+    if o[0] == 0 || ip.is_broadcast() || ip.is_multicast() {
         return Err(SsrfError::BlockedIp("unspecified/multicast/broadcast"));
     }
     if !policy.allow_private_dev {
@@ -194,11 +194,46 @@ fn check_ipv6(ip: Ipv6Addr, policy: SsrfPolicy) -> Result<(), SsrfError> {
     if (seg[0] & 0xffc0) == 0xfe80 {
         return Err(SsrfError::BlockedIp("ipv6 link-local"));
     }
+    if (seg[0] & 0xffc0) == 0xfec0 {
+        return Err(SsrfError::BlockedIp("ipv6 site-local"));
+    }
     if ip == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254) {
         return Err(SsrfError::BlockedIp("ipv6 cloud metadata"));
     }
     if ip.is_unspecified() || ip.is_multicast() {
         return Err(SsrfError::BlockedIp("ipv6 unspecified/multicast"));
+    }
+    if seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 {
+        return Err(SsrfError::BlockedIp("ipv6 discard-only"));
+    }
+    // Block IPv4 transition prefixes unconditionally so embedded IPv4 addresses cannot bypass SSRF checks.
+    if seg[0] == 0
+        && seg[1] == 0
+        && seg[2] == 0
+        && seg[3] == 0
+        && seg[4] == 0
+        && seg[5] == 0
+        && !ip.is_loopback()
+    {
+        return Err(SsrfError::BlockedIp("ipv6 ipv4-compatible"));
+    }
+    if seg[0] == 0x0064
+        && seg[1] == 0xff9b
+        && seg[2] == 0
+        && seg[3] == 0
+        && seg[4] == 0
+        && seg[5] == 0
+    {
+        return Err(SsrfError::BlockedIp("ipv6 nat64"));
+    }
+    if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001 {
+        return Err(SsrfError::BlockedIp("ipv6 nat64 local-use"));
+    }
+    if seg[0] == 0x2002 {
+        return Err(SsrfError::BlockedIp("ipv6 6to4"));
+    }
+    if seg[0] == 0x2001 && seg[1] == 0x0000 {
+        return Err(SsrfError::BlockedIp("ipv6 teredo"));
     }
     if !policy.allow_private_dev {
         if ip.is_loopback() {
@@ -209,6 +244,24 @@ fn check_ipv6(ip: Ipv6Addr, policy: SsrfPolicy) -> Result<(), SsrfError> {
         }
     }
     Ok(())
+}
+
+/// Detect non-canonical numeric IPv4 notations (decimal integer, hex, octal, or short dotted forms)
+/// that bypass `IpAddr::from_str` yet may be parsed by OS resolvers (`inet_aton`/`getaddrinfo`).
+fn is_non_canonical_ipv4_host(host: &str) -> bool {
+    let Some(last_label) = host.rsplit('.').next() else {
+        return false;
+    };
+    if last_label.is_empty() {
+        return false;
+    }
+    if let Some(hex_part) = last_label
+        .strip_prefix("0x")
+        .or_else(|| last_label.strip_prefix("0X"))
+    {
+        return hex_part.is_empty() || hex_part.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    last_label.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Validate an upstream URL against SSRF rules (T-6.9).
@@ -238,6 +291,10 @@ pub fn validate_upstream_url(raw: &str, policy: SsrfPolicy) -> Result<ParsedUrl,
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
     {
+        return Err(SsrfError::InvalidUrl);
+    }
+
+    if is_non_canonical_ipv4_host(host) {
         return Err(SsrfError::InvalidUrl);
     }
 
@@ -756,6 +813,96 @@ mod tests {
             assert!(
                 validate_upstream_url(&url, strict).is_err(),
                 "expected SSRF block for {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn t_f46a_1_ssrf_blocks_zero_net_special_ipv6_and_noncanonical_ipv4() {
+        let strict = SsrfPolicy::default();
+        let dev = SsrfPolicy {
+            allow_private_dev: true,
+        };
+        let scheme = "http";
+
+        for host in [
+            "0.0.0.0",
+            "0.1.2.3",
+            "[::ffff:0.1.2.3]",
+            "[::127.0.0.1]",
+            "[::169.254.169.254]",
+            "[::1.2.3.4]",
+            "[64:ff9b::127.0.0.1]",
+            "[64:ff9b::93.184.216.34]",
+            "[64:ff9b:1::1]",
+            "[2002:7f00:1::]",
+            "[2001:0000:4136:e378:8000:63bf:3fff:fdd2]",
+            "[fec0::1]",
+            "[100::1]",
+        ] {
+            let url = format!("{scheme}://{host}/probe");
+            assert!(
+                matches!(
+                    validate_upstream_url(&url, strict),
+                    Err(SsrfError::BlockedIp(_))
+                ),
+                "strict policy must block {url}"
+            );
+            assert!(
+                matches!(
+                    validate_upstream_url(&url, dev),
+                    Err(SsrfError::BlockedIp(_))
+                ),
+                "dev policy must also block {url}"
+            );
+        }
+
+        // Loopback ::1 remains allowed only in dev mode.
+        let v6_loop = format!("{scheme}://[::1]:8080/probe");
+        assert!(matches!(
+            validate_upstream_url(&v6_loop, strict),
+            Err(SsrfError::BlockedIp(_))
+        ));
+        assert!(validate_upstream_url(&v6_loop, dev).is_ok());
+
+        for obfuscated in [
+            "2130706433",
+            "0x7f000001",
+            "0X7F000001",
+            "0177.0.0.1",
+            "127.1",
+            "127.0.1",
+            "127.00.00.01",
+            "127.0.0.0x1",
+            "0x7f.0.0.1",
+            "2130706433.",
+            "1.2.3.0x",
+        ] {
+            let url = format!("{scheme}://{obfuscated}/probe");
+            assert_eq!(
+                validate_upstream_url(&url, strict),
+                Err(SsrfError::InvalidUrl),
+                "non-canonical IPv4 must fail closed: {url}"
+            );
+            assert_eq!(
+                validate_upstream_url(&url, dev),
+                Err(SsrfError::InvalidUrl),
+                "non-canonical IPv4 must fail closed even in dev mode: {url}"
+            );
+        }
+
+        // Public canonical IPv4, public IPv6, and regular hostnames remain allowed.
+        let hex_sub = ["0x1", "example", "test"].join(".");
+        for ok_host in [
+            "93.184.216.34",
+            "[2606:2800:220:1:248:1893:25c8:1946]",
+            hex_sub.as_str(),
+            "mcp.example.test",
+        ] {
+            let url = format!("https://{ok_host}/mcp");
+            assert!(
+                validate_upstream_url(&url, strict).is_ok(),
+                "should allow {url}"
             );
         }
     }
