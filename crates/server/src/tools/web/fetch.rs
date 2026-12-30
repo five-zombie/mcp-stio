@@ -2,6 +2,8 @@
 //! verification, public GitHub blob-to-raw mapping, bounded reads, RAM reservation,
 //! and native MCP image block encoding (`<= 1 MiB`).
 
+use std::io;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -10,7 +12,7 @@ use mcp_studio_core::proxy::{MAX_REDIRECTS, ParsedUrl, SsrfPolicy};
 use mcp_studio_core::queue::ToolFailure;
 use mcp_studio_core::resources::ResourceGovernor;
 
-use crate::outbound::{OutboundError, verify_resolved_ips};
+use crate::outbound::{OutboundError, verify_socket_addrs};
 use crate::tools::encode_base64_rfc4648;
 
 use super::media::{
@@ -162,13 +164,53 @@ fn map_outbound_err(err: OutboundError) -> WebError {
     }
 }
 
-fn build_agent(timeout: Duration) -> ureq::Agent {
+fn make_pinned_resolver(
+    expected_host: String,
+    expected_port: u16,
+    pinned_addrs: Vec<SocketAddr>,
+) -> impl ureq::Resolver + 'static {
+    move |netloc: &str| {
+        let Some((raw_host, raw_port)) = netloc.rsplit_once(':') else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "pinned resolver rejected malformed netloc",
+            ));
+        };
+        let Ok(port) = raw_port.parse::<u16>() else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "pinned resolver rejected invalid port",
+            ));
+        };
+        let host = raw_host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(raw_host)
+            .trim_end_matches('.');
+        if port != expected_port || !host.eq_ignore_ascii_case(&expected_host) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("pinned resolver rejected unexpected target '{netloc}'"),
+            ));
+        }
+        if pinned_addrs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "pinned resolver has no verified addresses",
+            ));
+        }
+        Ok(pinned_addrs.clone())
+    }
+}
+
+fn build_agent(timeout: Duration, resolver: impl ureq::Resolver + 'static) -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout(timeout)
         .timeout_connect(timeout)
         .timeout_read(timeout)
         .timeout_write(timeout)
         .redirects(0)
+        .resolver(resolver)
         .build()
 }
 
@@ -218,6 +260,37 @@ pub(super) fn execute_fetch(
     enforce_same_origin: Option<&ParsedUrl>,
     allow_images: bool,
 ) -> Result<FetchResponse, WebError> {
+    execute_fetch_with_resolver(
+        env,
+        raw_url,
+        method,
+        deadline_at,
+        max_per_request,
+        enforce_same_origin,
+        allow_images,
+        |host, port| {
+            (host, port)
+                .to_socket_addrs()
+                .map(Iterator::collect)
+                .map_err(|e| OutboundError::Dns(format!("DNS failed: {e}")))
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_fetch_with_resolver<F>(
+    env: &FetchEnv<'_>,
+    raw_url: &str,
+    method: FetchMethod,
+    deadline_at: Instant,
+    max_per_request: Duration,
+    enforce_same_origin: Option<&ParsedUrl>,
+    allow_images: bool,
+    mut resolve_fn: F,
+) -> Result<FetchResponse, WebError>
+where
+    F: FnMut(&str, u16) -> Result<Vec<SocketAddr>, OutboundError>,
+{
     let requested_url = strip_url_fragment(raw_url).to_string();
     let (mut current_url, github_rewritten) =
         match normalize_github_blob_url_with_policy(&requested_url, env.initial_policy)? {
@@ -238,10 +311,19 @@ pub(super) fn execute_fetch(
         } else {
             env.redirect_policy
         };
-        verify_resolved_ips(&current_parsed.host, current_parsed.port, active_policy)
-            .map_err(map_outbound_err)?;
+        let candidates =
+            resolve_fn(&current_parsed.host, current_parsed.port).map_err(map_outbound_err)?;
+        let pinned_addrs =
+            verify_socket_addrs(candidates, active_policy).map_err(map_outbound_err)?;
 
-        let agent = build_agent(hop_timeout);
+        let agent = build_agent(
+            hop_timeout,
+            make_pinned_resolver(
+                current_parsed.host.clone(),
+                current_parsed.port,
+                pinned_addrs,
+            ),
+        );
         let req = match method {
             FetchMethod::Get => agent.get(&current_url),
             FetchMethod::Head => agent.head(&current_url),
@@ -918,5 +1000,116 @@ mod tests {
         assert_eq!(ledger.inflight_bytes(), 0);
 
         handle.join().expect("server thread finished");
+    }
+
+    #[test]
+    fn t_f46a_3_pinned_resolver_blocks_unexpected_target_and_prevents_dns_rebinding() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use ureq::Resolver;
+
+        let pinned: SocketAddr = "93.184.216.34:443".parse().expect("valid addr");
+        let resolver = make_pinned_resolver("target.test".to_string(), 443, vec![pinned]);
+        assert_eq!(
+            resolver.resolve("target.test:443").expect("exact match"),
+            vec![pinned]
+        );
+        assert_eq!(
+            resolver
+                .resolve("TARGET.TEST.:443")
+                .expect("case and trailing dot"),
+            vec![pinned]
+        );
+        assert!(resolver.resolve("other.test:443").is_err());
+        assert!(resolver.resolve("target.test:8443").is_err());
+        assert!(resolver.resolve("target.test").is_err());
+        assert!(resolver.resolve("target.test:abc").is_err());
+
+        let v6_pinned: SocketAddr = "[::1]:8080".parse().expect("valid v6 addr");
+        let v6_resolver = make_pinned_resolver("::1".to_string(), 8080, vec![v6_pinned]);
+        assert_eq!(
+            v6_resolver.resolve("[::1]:8080").expect("v6 bracketed"),
+            vec![v6_pinned]
+        );
+
+        let empty_resolver = make_pinned_resolver("target.test".to_string(), 443, Vec::new());
+        assert!(empty_resolver.resolve("target.test:443").is_err());
+
+        // End-to-end DNS rebinding simulation: resolver yields good server on call 1 and
+        // would rebind to evil listener on call 2; ureq must never trigger call 2 or connect to evil.
+        let (good_port, good_hits, good_handle) = spawn_server(1, |_| {
+            (
+                200,
+                "OK",
+                vec![("Content-Type", "text/plain".into())],
+                b"pinned-good".to_vec(),
+            )
+        });
+        let evil_listener = TcpListener::bind("127.0.0.1:0").expect("bind evil listener");
+        let evil_port = evil_listener.local_addr().expect("evil addr").port();
+        evil_listener
+            .set_nonblocking(true)
+            .expect("set nonblocking");
+
+        let good_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), good_port);
+        let evil_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), evil_port);
+        let ledger = WebRamLedger::new();
+        let gov = test_governor();
+        let dev = SsrfPolicy {
+            allow_private_dev: true,
+        };
+        let env = FetchEnv::for_test(&ledger, &gov, dev, dev, Some(16 * 1024 * 1024));
+
+        let resolve_calls = AtomicUsize::new(0);
+        let url = format!("http://rebind.test:{good_port}/data");
+        let resp = execute_fetch_with_resolver(
+            &env,
+            &url,
+            FetchMethod::Get,
+            Instant::now() + MAX_FETCH_DEADLINE,
+            MAX_FETCH_DEADLINE,
+            None,
+            false,
+            |_host, _port| {
+                let n = resolve_calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Ok(vec![good_addr])
+                } else {
+                    Ok(vec![evil_addr])
+                }
+            },
+        )
+        .expect("pinned fetch must succeed against initial verified address");
+        assert_eq!(resolve_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(good_hits.load(Ordering::SeqCst), 1);
+        assert!(
+            evil_listener.accept().is_err(),
+            "evil rebinding listener must receive zero connections"
+        );
+        match resp.body {
+            FetchBody::Text(body) => assert_eq!(body, "pinned-good"),
+            other => panic!("expected text body, got {other:?}"),
+        }
+
+        // Mixed DNS response containing any blocked IP must fail closed before connecting.
+        let mixed_err = execute_fetch_with_resolver(
+            &env,
+            &format!("http://mixed.test:{good_port}/data"),
+            FetchMethod::Get,
+            Instant::now() + MAX_FETCH_DEADLINE,
+            MAX_FETCH_DEADLINE,
+            None,
+            false,
+            |_host, _port| {
+                Ok(vec![
+                    good_addr,
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), good_port),
+                ])
+            },
+        )
+        .expect_err("mixed DNS response with metadata IP must fail closed");
+        assert_eq!(mixed_err.code(), "unsafe_url");
+        assert_eq!(ledger.inflight_bytes(), 0);
+
+        good_handle.join().expect("good server finished");
     }
 }

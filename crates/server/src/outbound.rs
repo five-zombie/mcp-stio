@@ -7,7 +7,7 @@
 
 use std::fmt;
 use std::io::Read;
-use std::net::ToSocketAddrs;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::time::Duration;
 
 use mcp_studio_core::proxy::{
@@ -39,20 +39,40 @@ impl fmt::Display for OutboundError {
     }
 }
 
-/// Resolve `host:port` and verify every returned IP address against `policy`.
-pub fn verify_resolved_ips(host: &str, port: u16, policy: SsrfPolicy) -> Result<(), OutboundError> {
+/// Verify every candidate socket address against `policy` and return the pinned list.
+pub fn verify_socket_addrs<I>(
+    addrs: I,
+    policy: SsrfPolicy,
+) -> Result<Vec<SocketAddr>, OutboundError>
+where
+    I: IntoIterator<Item = SocketAddr>,
+{
+    let mut verified = Vec::new();
+    for addr in addrs {
+        check_ip_allowed(addr.ip(), policy).map_err(|e| OutboundError::UnsafeUrl(e.to_string()))?;
+        verified.push(addr);
+    }
+    if verified.is_empty() {
+        return Err(OutboundError::Dns("DNS returned no addresses".to_string()));
+    }
+    Ok(verified)
+}
+
+/// Resolve `host:port`, verify every returned IP against `policy`, and return the pinned addresses.
+pub fn resolve_and_verify_ips(
+    host: &str,
+    port: u16,
+    policy: SsrfPolicy,
+) -> Result<Vec<SocketAddr>, OutboundError> {
     let addrs = (host, port)
         .to_socket_addrs()
         .map_err(|e| OutboundError::Dns(format!("DNS failed: {e}")))?;
-    let mut resolved = false;
-    for addr in addrs {
-        resolved = true;
-        check_ip_allowed(addr.ip(), policy).map_err(|e| OutboundError::UnsafeUrl(e.to_string()))?;
-    }
-    if !resolved {
-        return Err(OutboundError::Dns("DNS returned no addresses".to_string()));
-    }
-    Ok(())
+    verify_socket_addrs(addrs, policy)
+}
+
+/// Resolve `host:port` and verify every returned IP address against `policy`.
+pub fn verify_resolved_ips(host: &str, port: u16, policy: SsrfPolicy) -> Result<(), OutboundError> {
+    resolve_and_verify_ips(host, port, policy).map(|_| ())
 }
 
 /// Perform an SSRF-hardened HTTP GET and return `(status_code, utf8_body)`.
