@@ -74,7 +74,18 @@ pub(super) fn evaluate_proxy_cors(
     is_preflight: bool,
 ) -> Result<mcp_studio_core::cors::CorsDecision, String> {
     let origin = headers.get("origin").and_then(|v| v.to_str().ok());
-    let cors_cfg = mcp_studio_core::cors::CorsConfig::from_json(&px.cors_json);
+    let cors_cfg = mcp_studio_core::cors::CorsConfig::from_json(&px.cors_json).map_err(|e| {
+        state
+            .runtime
+            .metrics
+            .persist_errors
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        state.control.logger.warn(
+            "invalid proxy cors_json",
+            &[field("proxy_id", &px.id), field("error", &e.to_string())],
+        );
+        format!("invalid proxy cors_json: {e}")
+    })?;
     let public_urls: Vec<String> = {
         let db = mcp_studio_core::lock(&state.runtime.db);
         repo::get_tunnel(db.conn(), &px.id)

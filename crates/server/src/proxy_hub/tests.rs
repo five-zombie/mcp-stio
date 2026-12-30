@@ -1801,6 +1801,42 @@ fn t_sh_11_evaluate_proxy_cors_fails_closed_on_db_error() {
     );
 }
 
+#[test]
+fn t_f46a_2_evaluate_proxy_cors_fails_closed_on_corrupt_json() {
+    use std::sync::atomic::Ordering;
+
+    let state = test_state();
+    let now = 1_700_000_100_000i64;
+    let mut px = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        repo::create_proxy(
+            db.conn(),
+            &NewProxyInstance {
+                slug: Some("tf46a2-cors-px".into()),
+                title: "TF46A2 CORS Proxy".into(),
+                description: String::new(),
+                host: LOOPBACK.into(),
+                preferred_port: None,
+                target_url: format!("{LOOPBACK}:19996"),
+                transport: "streamable".into(),
+                timeout_ms: 5_000,
+                allow_localhost_target: true,
+                auto_start: false,
+            },
+            now,
+        )
+        .unwrap()
+    };
+    px.cors_json = "{not-valid-json".into();
+
+    let err = evaluate_proxy_cors(&state, &px, &HeaderMap::new(), false).unwrap_err();
+    assert!(err.contains("cors_json"), "{err}");
+    assert_eq!(
+        state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+        1
+    );
+}
+
 #[tokio::test]
 async fn t_sh_12_proxy_start_and_tunnel_start_fail_closed_on_policy_db_error() {
     use std::sync::atomic::Ordering;

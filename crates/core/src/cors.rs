@@ -75,8 +75,9 @@ impl Default for CorsConfig {
 }
 
 impl CorsConfig {
-    pub fn from_json(raw: &str) -> Self {
-        serde_json::from_str(raw).unwrap_or_default()
+    /// Parse a serialized `CorsConfig` strictly so corrupt policy JSON fails closed.
+    pub fn from_json(raw: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(raw)
     }
 }
 
@@ -235,7 +236,7 @@ pub fn evaluate_cors_with_public_urls(
 pub fn extract_origin(url: &str) -> Option<String> {
     let u = url.trim();
     let (scheme, rest) = u.split_once("://")?;
-    let authority = rest.split('/').next()?;
+    let authority = rest.split(['/', '?', '#']).next()?;
     if authority.is_empty() {
         return None;
     }
@@ -534,5 +535,39 @@ mod tests {
             true,
         );
         assert!(!d3.allowed);
+    }
+
+    #[test]
+    fn t_f46a_2_cors_from_json_fails_closed_and_extract_origin_strips_query_and_fragment() {
+        assert!(CorsConfig::from_json("{corrupt").is_err());
+        assert!(CorsConfig::from_json("").is_err());
+        let parsed = CorsConfig::from_json(r#"{"mode":"off"}"#).unwrap();
+        assert_eq!(parsed.mode, "off");
+
+        let origin = format!("https://{}", "example.test");
+        assert_eq!(
+            extract_origin(&format!("{origin}?foo=bar")),
+            Some(origin.clone())
+        );
+        assert_eq!(
+            extract_origin(&format!("{origin}#section")),
+            Some(origin.clone())
+        );
+        assert_eq!(
+            extract_origin("HTTPS://Example.TEST:8443?a=1#frag"),
+            Some("https://Example.TEST:8443".to_string())
+        );
+        assert_eq!(extract_origin("https://?foo=bar"), None);
+        assert_eq!(extract_origin("https://#frag"), None);
+
+        let auto_cfg = CorsConfig::default();
+        let matched = evaluate_cors(
+            &auto_cfg,
+            Some(&origin),
+            Some(&format!("{origin}?foo=bar")),
+            &[],
+            false,
+        );
+        assert!(matched.allowed);
     }
 }

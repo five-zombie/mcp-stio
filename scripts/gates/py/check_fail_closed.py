@@ -82,6 +82,27 @@ CRITICAL_CALL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
             re.DOTALL,
         ),
     ),
+    (
+        "CorsConfig::from_json + unwrap_or*",
+        re.compile(
+            r"\bCorsConfig::from_json\s*\([^;{}]*?\)\s*\.unwrap_or(?:_else|_default)?\s*\(",
+            re.DOTALL,
+        ),
+    ),
+    (
+        "CorsConfig json + unwrap_or*",
+        re.compile(
+            r"\bserde_json::from_str\s*::\s*<\s*(?:[A-Za-z0-9_]+::)*CorsConfig\s*>\s*\([^;{}]*?\)\s*\.unwrap_or(?:_else|_default)?\s*\(",
+            re.DOTALL,
+        ),
+    ),
+    (
+        "cors_json parse + unwrap_or*",
+        re.compile(
+            r"\bserde_json::from_str\s*\([^;{}]*?cors_json[^;{}]*?\)\s*\.unwrap_or(?:_else|_default)?\s*\(",
+            re.DOTALL,
+        ),
+    ),
 ]
 
 

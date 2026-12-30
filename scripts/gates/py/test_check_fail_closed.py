@@ -213,6 +213,29 @@ class CheckFailClosedTests(unittest.TestCase):
             ],
         )
 
+    def test_detects_cors_config_from_json_and_cors_json_unwrap_or(self) -> None:
+        src = """
+        pub fn parse(raw: &str, cors_json: &str) {
+            let _a = CorsConfig::from_json(raw).unwrap_or_default();
+            let _b = mcp_studio_core::cors::CorsConfig::from_json(raw)
+                .unwrap_or_else(|_| CorsConfig::default());
+            let _c = serde_json::from_str::<mcp_studio_core::cors::CorsConfig>(raw)
+                .unwrap_or_default();
+            let _d = serde_json::from_str(cors_json).unwrap_or_default();
+            let _ok = CorsConfig::from_json(raw).map_err(|e| e.to_string());
+        }
+        """
+        hits = gate.scan_source("crates/demo/src/lib.rs", src)
+        self.assertEqual(
+            hits,
+            [
+                ("CorsConfig::from_json + unwrap_or*", 3, "crates/demo/src/lib.rs"),
+                ("CorsConfig::from_json + unwrap_or*", 4, "crates/demo/src/lib.rs"),
+                ("CorsConfig json + unwrap_or*", 6, "crates/demo/src/lib.rs"),
+                ("cors_json parse + unwrap_or*", 8, "crates/demo/src/lib.rs"),
+            ],
+        )
+
     def test_main_exit_codes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             src_dir = os.path.join(tmp, "crates", "demo", "src")
