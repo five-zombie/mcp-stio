@@ -172,11 +172,45 @@ pub(crate) fn validate_public_url(raw: &str) -> Result<ParsedUrl, WebError> {
     validate_url_with_policy(raw, SsrfPolicy::default())
 }
 
+const MAX_GITHUB_OWNER_LEN: usize = 39;
+
+/// Match canonical GitHub user/organization login rules: 1..=39 ASCII
+/// alphanumeric characters or single internal hyphens (no leading/trailing/double `-`).
+fn is_valid_github_owner(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg.len() <= MAX_GITHUB_OWNER_LEN
+        && !seg.starts_with('-')
+        && !seg.ends_with('-')
+        && !seg.contains("--")
+        && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn is_valid_github_repo(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn is_valid_github_ref(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.starts_with('.')
+        && !seg.ends_with('.')
+        && !seg.contains("..")
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
+}
+
 /// Map a public GitHub blob URL (`https://github.com/OWNER/REPO/blob/REF/PATH`)
 /// to its raw content URL (`https://raw.githubusercontent.com/OWNER/REPO/REF/PATH`).
 /// Returns `Err(WebError::UnsafeUrl)` on SSRF/invalid URLs (fail-closed) and `Ok(None)`
 /// for non-matching hosts, non-HTTPS schemes, non-default ports, non-blob paths, or
-/// paths containing empty / dot segments.
+/// segments containing empty, dot, whitespace, or illegal characters.
 pub(crate) fn normalize_github_blob_url_with_policy(
     raw: &str,
     policy: SsrfPolicy,
@@ -203,9 +237,9 @@ pub(crate) fn normalize_github_blob_url_with_policy(
         return Ok(None);
     };
     if kind != "blob"
-        || owner.is_empty()
-        || repo.is_empty()
-        || git_ref.is_empty()
+        || !is_valid_github_owner(owner)
+        || !is_valid_github_repo(repo)
+        || !is_valid_github_ref(git_ref)
         || file_path.is_empty()
         || file_path.ends_with('/')
         || file_path
@@ -435,5 +469,89 @@ mod tests {
         let ssrf_err = normalize_github_blob_url(&loopback)
             .expect_err("SSRF URL must fail closed instead of returning None");
         assert_eq!(ssrf_err.code(), "unsafe_url");
+    }
+
+    #[test]
+    fn t_f46b_3_github_blob_rejects_dot_segments_and_illegal_chars_in_owner_repo_ref() {
+        let gh = "github.com";
+        let raw_gh = "raw.githubusercontent.com";
+
+        // Valid owner (single char, hyphenated, 39-char cap), repo (including `.github`),
+        // and refs (SemVer/build metadata) still rewrite.
+        let max_owner = "a".repeat(MAX_GITHUB_OWNER_LEN);
+        let max_owner_path = format!("/{max_owner}/mcp-stio/blob/main/README.md");
+        let max_owner_expected = format!("/{max_owner}/mcp-stio/main/README.md");
+        let over_max_owner_path = format!(
+            "/{}/mcp-stio/blob/main/README.md",
+            "a".repeat(MAX_GITHUB_OWNER_LEN + 1)
+        );
+        for (path, expected) in [
+            (
+                "/five-zombie/.github/blob/v1.2.3+build.1/README.md",
+                "/five-zombie/.github/v1.2.3+build.1/README.md",
+            ),
+            (
+                "/five-zombie/mcp_stio/blob/release-2026_12/Cargo.toml",
+                "/five-zombie/mcp_stio/release-2026_12/Cargo.toml",
+            ),
+            (
+                "/a/mcp-stio/blob/main/README.md",
+                "/a/mcp-stio/main/README.md",
+            ),
+            (max_owner_path.as_str(), max_owner_expected.as_str()),
+        ] {
+            assert_eq!(
+                normalize_github_blob_url(&gh_url("https", gh, path)),
+                Ok(Some(gh_url("https", raw_gh, expected))),
+                "path={path}"
+            );
+        }
+
+        // Empty, dot, traversal, invalid owner hyphens/length, percent-encoded, backslash,
+        // illegal char, and non-ASCII whitespace segments return Ok(None).
+        for bad_path in [
+            "//mcp-stio/blob/main/README.md",
+            "/./mcp-stio/blob/main/README.md",
+            "/../mcp-stio/blob/main/README.md",
+            "/-/mcp-stio/blob/main/README.md",
+            "/-owner/mcp-stio/blob/main/README.md",
+            "/owner-/mcp-stio/blob/main/README.md",
+            "/bad--owner/mcp-stio/blob/main/README.md",
+            over_max_owner_path.as_str(),
+            "/bad_owner/mcp-stio/blob/main/README.md",
+            "/bad.owner/mcp-stio/blob/main/README.md",
+            "/bad%20owner/mcp-stio/blob/main/README.md",
+            "/five-zombie//blob/main/README.md",
+            "/five-zombie/./blob/main/README.md",
+            "/five-zombie/../blob/main/README.md",
+            "/five-zombie/mcp%2fstio/blob/main/README.md",
+            "/five-zombie/mcp\\stio/blob/main/README.md",
+            "/five-zombie/mcp-stio/blob//README.md",
+            "/five-zombie/mcp-stio/blob/./README.md",
+            "/five-zombie/mcp-stio/blob/../main/README.md",
+            "/five-zombie/mcp-stio/blob/a..b/README.md",
+            "/five-zombie/mcp-stio/blob/.hidden/README.md",
+            "/five-zombie/mcp-stio/blob/ref./README.md",
+            "/five-zombie/mcp-stio/blob/main%20x/README.md",
+            "/five-zombie/mcp-stio/blob/..%2fmain/README.md",
+            "/five-zombie/mcp-stio/blob/main\\x/README.md",
+            "/five-zombie/mcp-stio/blob/main@1/README.md",
+            "/five-zombie/mcp-stio/blob/main\u{00a0}x/README.md",
+        ] {
+            assert_eq!(
+                normalize_github_blob_url(&gh_url("https", gh, bad_path)),
+                Ok(None),
+                "bad_path={bad_path:?}"
+            );
+        }
+
+        // ASCII whitespace is rejected fail-closed as unsafe_url by URL parsing.
+        let ascii_ws = gh_url("https", gh, "/five-zombie/mcp-stio/blob/main x/README.md");
+        assert_eq!(
+            normalize_github_blob_url(&ascii_ws)
+                .expect_err("ASCII whitespace in URL must fail closed")
+                .code(),
+            "unsafe_url"
+        );
     }
 }

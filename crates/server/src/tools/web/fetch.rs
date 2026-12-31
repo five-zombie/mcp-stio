@@ -122,7 +122,7 @@ pub(super) enum FetchBody {
 }
 
 #[derive(Debug)]
-pub(super) struct FetchResponse {
+pub(super) struct FetchResponse<'a> {
     pub(super) requested_url: String,
     pub(super) final_url: String,
     pub(super) final_parsed: ParsedUrl,
@@ -132,6 +132,7 @@ pub(super) struct FetchResponse {
     pub(super) content_length: Option<u64>,
     pub(super) redirect_count: usize,
     pub(super) body: FetchBody,
+    pub(super) ram_guard: Option<WebRamGuard<'a>>,
 }
 
 fn parse_content_length_value(raw: &str) -> Result<u64, WebError> {
@@ -244,68 +245,68 @@ fn check_deadline_remaining(
     Ok(remaining.min(max_request))
 }
 
-/// Execute an SSRF-hardened `GET` or `HEAD` fetch within `deadline_at`.
-///
-/// Each hop validates URL syntax, SSRF policy, and resolved IPs before opening a socket.
-/// When `enforce_same_origin` is `Some(origin)`, any redirect leaving that origin fails
-/// closed with `WebError::CrossOriginRedirect`.
-/// When `allow_images` is `false` (used by `web.crawl`), raster image responses are
-/// rejected without downloading the body.
-pub(super) fn execute_fetch(
-    env: &FetchEnv<'_>,
-    raw_url: &str,
-    method: FetchMethod,
-    deadline_at: Instant,
-    max_per_request: Duration,
-    enforce_same_origin: Option<&ParsedUrl>,
-    allow_images: bool,
-) -> Result<FetchResponse, WebError> {
-    execute_fetch_with_resolver(
-        env,
-        raw_url,
-        method,
-        deadline_at,
-        max_per_request,
-        enforce_same_origin,
-        allow_images,
-        |host, port| {
-            (host, port)
-                .to_socket_addrs()
-                .map(Iterator::collect)
-                .map_err(|e| OutboundError::Dns(format!("DNS failed: {e}")))
-        },
-    )
+/// Per-call options controlling SSRF-hardened HTTP fetches.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct FetchOptions<'a> {
+    pub(super) method: FetchMethod,
+    pub(super) deadline_at: Instant,
+    pub(super) max_per_request: Duration,
+    pub(super) enforce_same_origin: Option<&'a ParsedUrl>,
+    pub(super) allow_images: bool,
+    pub(super) rewrite_github_blob: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn execute_fetch_with_resolver<F>(
-    env: &FetchEnv<'_>,
+pub(super) fn system_resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, OutboundError> {
+    (host, port)
+        .to_socket_addrs()
+        .map(Iterator::collect)
+        .map_err(|e| OutboundError::Dns(format!("DNS failed: {e}")))
+}
+
+/// Execute an SSRF-hardened `GET` or `HEAD` fetch within `opts.deadline_at`.
+///
+/// Each hop validates URL syntax, SSRF policy, and resolved IPs before opening a socket.
+/// When `opts.enforce_same_origin` is `Some(origin)`, any redirect leaving that origin fails
+/// closed with `WebError::CrossOriginRedirect`.
+/// When `opts.allow_images` is `false` (used by `web.crawl`), raster image responses are
+/// rejected without downloading the body.
+/// When `opts.rewrite_github_blob` is `true` (used by `web.fetch`), public GitHub blob URLs
+/// map to `raw.githubusercontent.com`; `web.crawl` sets it to `false` to stay same-origin.
+pub(super) fn execute_fetch<'a>(
+    env: &FetchEnv<'a>,
     raw_url: &str,
-    method: FetchMethod,
-    deadline_at: Instant,
-    max_per_request: Duration,
-    enforce_same_origin: Option<&ParsedUrl>,
-    allow_images: bool,
+    opts: FetchOptions<'_>,
+) -> Result<FetchResponse<'a>, WebError> {
+    execute_fetch_with_resolver(env, raw_url, opts, system_resolve)
+}
+
+pub(super) fn execute_fetch_with_resolver<'a, F>(
+    env: &FetchEnv<'a>,
+    raw_url: &str,
+    opts: FetchOptions<'_>,
     mut resolve_fn: F,
-) -> Result<FetchResponse, WebError>
+) -> Result<FetchResponse<'a>, WebError>
 where
     F: FnMut(&str, u16) -> Result<Vec<SocketAddr>, OutboundError>,
 {
     let requested_url = strip_url_fragment(raw_url).to_string();
-    let (mut current_url, github_rewritten) =
+    let (mut current_url, github_rewritten) = if opts.rewrite_github_blob {
         match normalize_github_blob_url_with_policy(&requested_url, env.initial_policy)? {
             Some(raw_gh) => (raw_gh, true),
             None => (requested_url.clone(), false),
-        };
+        }
+    } else {
+        (requested_url.clone(), false)
+    };
     let mut current_parsed = validate_url_with_policy(&current_url, env.initial_policy)?;
-    if let Some(origin) = enforce_same_origin
+    if let Some(origin) = opts.enforce_same_origin
         && !same_origin(origin, &current_parsed)
     {
         return Err(WebError::CrossOriginRedirect(current_url));
     }
 
     for hop in 0..=MAX_REDIRECTS {
-        let hop_timeout = check_deadline_remaining(deadline_at, max_per_request)?;
+        let hop_timeout = check_deadline_remaining(opts.deadline_at, opts.max_per_request)?;
         let active_policy = if hop == 0 {
             env.initial_policy
         } else {
@@ -324,7 +325,7 @@ where
                 pinned_addrs,
             ),
         );
-        let req = match method {
+        let req = match opts.method {
             FetchMethod::Get => agent.get(&current_url),
             FetchMethod::Head => agent.head(&current_url),
         }
@@ -345,7 +346,7 @@ where
             }
             let next_url = resolve_redirect_url(&current_parsed, loc);
             let next_parsed = validate_url_with_policy(&next_url, env.redirect_policy)?;
-            if let Some(origin) = enforce_same_origin
+            if let Some(origin) = opts.enforce_same_origin
                 && !same_origin(origin, &next_parsed)
             {
                 return Err(WebError::CrossOriginRedirect(next_url));
@@ -357,7 +358,7 @@ where
 
         let content_type = resp.header("content-type").unwrap_or("").trim().to_string();
         let content_length = parse_content_length(&resp)?;
-        if method == FetchMethod::Head || is_empty_status(status) {
+        if opts.method == FetchMethod::Head || is_empty_status(status) {
             return Ok(FetchResponse {
                 requested_url,
                 final_url: current_url,
@@ -368,13 +369,14 @@ where
                 content_length,
                 redirect_count: hop,
                 body: FetchBody::Empty,
+                ram_guard: None,
             });
         }
 
         let kind = classify_content_type(&content_type)?;
-        let body = match kind {
+        let (body, ram_guard) = match kind {
             ContentKind::RasterImage => {
-                if !allow_images {
+                if !opts.allow_images {
                     return Err(WebError::UnsupportedContentType(content_type));
                 }
                 if let Some(len) = content_length
@@ -384,13 +386,17 @@ where
                 }
                 let reserve_bytes =
                     (MAX_WEB_IMAGE_BYTES as u64).saturating_mul(IMAGE_RAM_PEAK_FACTOR);
-                let _guard = env.reserve(reserve_bytes)?;
+                // Keep the guard attached to FetchResponse until Base64/JSON encoding finishes.
+                let guard = env.reserve(reserve_bytes)?;
                 let bytes = read_capped_bytes(resp.into_reader(), MAX_WEB_IMAGE_BYTES)?;
                 let img_kind = validate_image_payload(&bytes)?;
-                FetchBody::Image {
-                    kind: img_kind,
-                    bytes,
-                }
+                (
+                    FetchBody::Image {
+                        kind: img_kind,
+                        bytes,
+                    },
+                    Some(guard),
+                )
             }
             ContentKind::Text => {
                 if let Some(len) = content_length
@@ -398,11 +404,12 @@ where
                 {
                     return Err(WebError::ResponseTooLarge(MAX_WEB_TEXT_BYTES));
                 }
-                let _guard = env.reserve(MAX_WEB_TEXT_BYTES as u64)?;
+                // Keep the guard attached to FetchResponse until slicing/JSON encoding finishes.
+                let guard = env.reserve(MAX_WEB_TEXT_BYTES as u64)?;
                 let bytes = read_capped_bytes(resp.into_reader(), MAX_WEB_TEXT_BYTES)?;
                 let text = decode_text_bytes(&bytes, &content_type)?;
                 drop(bytes);
-                FetchBody::Text(text)
+                (FetchBody::Text(text), Some(guard))
             }
         };
 
@@ -416,6 +423,7 @@ where
             content_length,
             redirect_count: hop,
             body,
+            ram_guard,
         });
     }
 
@@ -454,52 +462,53 @@ pub(super) fn required_url_arg(args: &Value) -> Result<&str, WebError> {
     Ok(raw)
 }
 
-pub(super) fn handle_web_fetch(env: &FetchEnv<'_>, args: &Value) -> Result<Value, ToolFailure> {
-    let url = required_url_arg(args).map_err(|e| e.to_tool_failure())?;
-    let method = FetchMethod::parse(args.get("method").and_then(Value::as_str))
-        .map_err(|e| e.to_tool_failure())?;
-    let (offset, limit) = parse_slice_args(args).map_err(|e| e.to_tool_failure())?;
-    let deadline_at = Instant::now() + MAX_FETCH_DEADLINE;
-
-    let resp = execute_fetch(
-        env,
-        url,
-        method,
-        deadline_at,
-        MAX_FETCH_DEADLINE,
-        None,
-        true,
-    )
-    .map_err(|e| e.to_tool_failure())?;
-
-    let ok = (200..400).contains(&resp.status);
-    match resp.body {
-        FetchBody::Empty => Ok(json!({
-            "url": resp.requested_url,
-            "final_url": resp.final_url,
-            "github_rewritten": resp.github_rewritten,
+fn build_fetch_payload<'a>(
+    resp: FetchResponse<'a>,
+    method: FetchMethod,
+    offset: usize,
+    limit: usize,
+    encode_b64: impl FnOnce(&[u8]) -> String,
+) -> (Value, Option<WebRamGuard<'a>>) {
+    let FetchResponse {
+        requested_url,
+        final_url,
+        github_rewritten,
+        status,
+        content_type,
+        content_length,
+        redirect_count,
+        body,
+        ram_guard,
+        ..
+    } = resp;
+    let ok = (200..400).contains(&status);
+    let payload = match body {
+        FetchBody::Empty => json!({
+            "url": requested_url,
+            "final_url": final_url,
+            "github_rewritten": github_rewritten,
             "method": method.as_str(),
-            "status": resp.status,
+            "status": status,
             "ok": ok,
-            "content_type": resp.content_type,
-            "content_length": resp.content_length,
-            "redirect_count": resp.redirect_count,
+            "content_type": content_type,
+            "content_length": content_length,
+            "redirect_count": redirect_count,
             "mode": "empty",
             "content": "",
-        })),
+        }),
         FetchBody::Text(text) => {
             let (slice, actual_offset, total_bytes, truncated) =
                 slice_utf8_bytes(&text, offset, limit);
             let mut payload = json!({
-                "url": resp.requested_url,
-                "final_url": resp.final_url,
-                "github_rewritten": resp.github_rewritten,
+                "url": requested_url,
+                "final_url": final_url,
+                "github_rewritten": github_rewritten,
                 "method": method.as_str(),
-                "status": resp.status,
+                "status": status,
                 "ok": ok,
-                "content_type": resp.content_type,
-                "content_length": resp.content_length,
-                "redirect_count": resp.redirect_count,
+                "content_type": content_type,
+                "content_length": content_length,
+                "redirect_count": redirect_count,
                 "mode": "text",
                 "offset": actual_offset,
                 "limit": limit,
@@ -514,33 +523,61 @@ pub(super) fn handle_web_fetch(env: &FetchEnv<'_>, args: &Value) -> Result<Value
                 );
             }
             drop(text);
-            Ok(payload)
+            payload
         }
         FetchBody::Image { kind, bytes } => {
             let size_bytes = bytes.len();
-            let b64 = encode_base64_rfc4648(&bytes);
+            let b64 = encode_b64(&bytes);
             drop(bytes);
             let image_block = json!({
                 "type": "image",
                 "data": b64,
                 "mimeType": kind.mime_type(),
             });
-            Ok(json!({
-                "url": resp.requested_url,
-                "final_url": resp.final_url,
-                "github_rewritten": resp.github_rewritten,
+            json!({
+                "url": requested_url,
+                "final_url": final_url,
+                "github_rewritten": github_rewritten,
                 "method": method.as_str(),
-                "status": resp.status,
+                "status": status,
                 "ok": ok,
-                "content_type": resp.content_type,
+                "content_type": content_type,
                 "mime_type": kind.mime_type(),
                 "size_bytes": size_bytes,
-                "redirect_count": resp.redirect_count,
+                "redirect_count": redirect_count,
                 "mode": "image",
                 "__mcp_image_blocks": [image_block],
-            }))
+            })
         }
-    }
+    };
+    (payload, ram_guard)
+}
+
+pub(super) fn handle_web_fetch(env: &FetchEnv<'_>, args: &Value) -> Result<Value, ToolFailure> {
+    let url = required_url_arg(args).map_err(|e| e.to_tool_failure())?;
+    let method = FetchMethod::parse(args.get("method").and_then(Value::as_str))
+        .map_err(|e| e.to_tool_failure())?;
+    let (offset, limit) = parse_slice_args(args).map_err(|e| e.to_tool_failure())?;
+    let deadline_at = Instant::now() + MAX_FETCH_DEADLINE;
+
+    let resp = execute_fetch(
+        env,
+        url,
+        FetchOptions {
+            method,
+            deadline_at,
+            max_per_request: MAX_FETCH_DEADLINE,
+            enforce_same_origin: None,
+            allow_images: true,
+            rewrite_github_blob: true,
+        },
+    )
+    .map_err(|e| e.to_tool_failure())?;
+
+    let (payload, ram_guard) =
+        build_fetch_payload(resp, method, offset, limit, encode_base64_rfc4648);
+    drop(ram_guard);
+    Ok(payload)
 }
 
 #[cfg(test)]
@@ -1064,11 +1101,14 @@ mod tests {
         let resp = execute_fetch_with_resolver(
             &env,
             &url,
-            FetchMethod::Get,
-            Instant::now() + MAX_FETCH_DEADLINE,
-            MAX_FETCH_DEADLINE,
-            None,
-            false,
+            FetchOptions {
+                method: FetchMethod::Get,
+                deadline_at: Instant::now() + MAX_FETCH_DEADLINE,
+                max_per_request: MAX_FETCH_DEADLINE,
+                enforce_same_origin: None,
+                allow_images: false,
+                rewrite_github_blob: true,
+            },
             |_host, _port| {
                 let n = resolve_calls.fetch_add(1, Ordering::SeqCst);
                 if n == 0 {
@@ -1089,16 +1129,22 @@ mod tests {
             FetchBody::Text(body) => assert_eq!(body, "pinned-good"),
             other => panic!("expected text body, got {other:?}"),
         }
+        assert_eq!(ledger.inflight_bytes(), MAX_WEB_TEXT_BYTES as u64);
+        drop(resp.ram_guard);
+        assert_eq!(ledger.inflight_bytes(), 0);
 
         // Mixed DNS response containing any blocked IP must fail closed before connecting.
         let mixed_err = execute_fetch_with_resolver(
             &env,
             &format!("http://mixed.test:{good_port}/data"),
-            FetchMethod::Get,
-            Instant::now() + MAX_FETCH_DEADLINE,
-            MAX_FETCH_DEADLINE,
-            None,
-            false,
+            FetchOptions {
+                method: FetchMethod::Get,
+                deadline_at: Instant::now() + MAX_FETCH_DEADLINE,
+                max_per_request: MAX_FETCH_DEADLINE,
+                enforce_same_origin: None,
+                allow_images: false,
+                rewrite_github_blob: true,
+            },
             |_host, _port| {
                 Ok(vec![
                     good_addr,
@@ -1111,5 +1157,231 @@ mod tests {
         assert_eq!(ledger.inflight_bytes(), 0);
 
         good_handle.join().expect("good server finished");
+    }
+
+    #[test]
+    fn t_f46b_2_ram_guard_stays_active_through_encoding_and_envelope_and_releases_on_error() {
+        let png = b"\x89PNG\r\n\x1a\nfake-png-body".to_vec();
+        let png_b64 = encode_base64_rfc4648(&png);
+        let (port, _, handle) = spawn_server(5, move |req| match req_path(req) {
+            "/ok.png" => (
+                200,
+                "OK",
+                vec![("Content-Type", "image/png".into())],
+                png.clone(),
+            ),
+            "/ok.txt" => (
+                200,
+                "OK",
+                vec![("Content-Type", "text/plain; charset=utf-8".into())],
+                b"hello-world".to_vec(),
+            ),
+            "/head" => (
+                200,
+                "OK",
+                vec![("Content-Type", "text/plain".into())],
+                Vec::new(),
+            ),
+            "/spoof.png" => (
+                200,
+                "OK",
+                vec![("Content-Type", "image/png".into())],
+                b"<svg></svg>".to_vec(),
+            ),
+            _ => (
+                200,
+                "OK",
+                vec![("Content-Type", "text/plain".into())],
+                b"abc\0def".to_vec(),
+            ),
+        });
+
+        let ledger = WebRamLedger::new();
+        let gov = test_governor();
+        let dev = SsrfPolicy {
+            allow_private_dev: true,
+        };
+        let env = FetchEnv::for_test(&ledger, &gov, dev, dev, Some(16 * 1024 * 1024));
+
+        // Image: guard remains held across Base64 encoding and JSON envelope construction.
+        let expected_img_bytes = (MAX_WEB_IMAGE_BYTES as u64).saturating_mul(IMAGE_RAM_PEAK_FACTOR);
+        let img_resp = execute_fetch(
+            &env,
+            &loopback_url(port, "/ok.png"),
+            FetchOptions {
+                method: FetchMethod::Get,
+                deadline_at: Instant::now() + MAX_FETCH_DEADLINE,
+                max_per_request: MAX_FETCH_DEADLINE,
+                enforce_same_origin: None,
+                allow_images: true,
+                rewrite_github_blob: true,
+            },
+        )
+        .expect("image fetch succeeds");
+        assert!(img_resp.ram_guard.is_some());
+        assert_eq!(ledger.inflight_bytes(), expected_img_bytes);
+        assert_eq!(gov.snapshot().claimed_bytes, expected_img_bytes);
+
+        let encoded_with_guard = AtomicUsize::new(0);
+        let (img_payload, img_guard) = build_fetch_payload(
+            img_resp,
+            FetchMethod::Get,
+            0,
+            DEFAULT_TEXT_SLICE_BYTES,
+            |bytes| {
+                assert_eq!(ledger.inflight_bytes(), expected_img_bytes);
+                assert_eq!(gov.snapshot().claimed_bytes, expected_img_bytes);
+                encoded_with_guard.store(1, Ordering::SeqCst);
+                encode_base64_rfc4648(bytes)
+            },
+        );
+        assert_eq!(encoded_with_guard.load(Ordering::SeqCst), 1);
+        assert_eq!(img_payload["mode"], "image");
+        assert_eq!(img_payload["__mcp_image_blocks"][0]["data"], png_b64);
+        assert_eq!(ledger.inflight_bytes(), expected_img_bytes);
+        assert_eq!(gov.snapshot().claimed_bytes, expected_img_bytes);
+        drop(img_guard);
+        assert_eq!(ledger.inflight_bytes(), 0);
+        assert_eq!(gov.snapshot().claimed_bytes, 0);
+
+        // Text: guard remains held across slicing and JSON envelope construction.
+        let expected_txt_bytes = MAX_WEB_TEXT_BYTES as u64;
+        let txt_resp = execute_fetch(
+            &env,
+            &loopback_url(port, "/ok.txt"),
+            FetchOptions {
+                method: FetchMethod::Get,
+                deadline_at: Instant::now() + MAX_FETCH_DEADLINE,
+                max_per_request: MAX_FETCH_DEADLINE,
+                enforce_same_origin: None,
+                allow_images: true,
+                rewrite_github_blob: true,
+            },
+        )
+        .expect("text fetch succeeds");
+        assert!(txt_resp.ram_guard.is_some());
+        assert_eq!(ledger.inflight_bytes(), expected_txt_bytes);
+        assert_eq!(gov.snapshot().claimed_bytes, expected_txt_bytes);
+
+        let (txt_payload, txt_guard) =
+            build_fetch_payload(txt_resp, FetchMethod::Get, 0, 5, encode_base64_rfc4648);
+        assert_eq!(txt_payload["mode"], "text");
+        assert_eq!(txt_payload["content"], "hello");
+        assert_eq!(txt_payload["truncated"], true);
+        assert_eq!(ledger.inflight_bytes(), expected_txt_bytes);
+        assert_eq!(gov.snapshot().claimed_bytes, expected_txt_bytes);
+        drop(txt_guard);
+        assert_eq!(ledger.inflight_bytes(), 0);
+        assert_eq!(gov.snapshot().claimed_bytes, 0);
+
+        // HEAD: no body reservation is acquired.
+        let head_resp = execute_fetch(
+            &env,
+            &loopback_url(port, "/head"),
+            FetchOptions {
+                method: FetchMethod::Head,
+                deadline_at: Instant::now() + MAX_FETCH_DEADLINE,
+                max_per_request: MAX_FETCH_DEADLINE,
+                enforce_same_origin: None,
+                allow_images: true,
+                rewrite_github_blob: true,
+            },
+        )
+        .expect("head fetch succeeds");
+        assert!(head_resp.ram_guard.is_none());
+        assert_eq!(ledger.inflight_bytes(), 0);
+        assert_eq!(gov.snapshot().claimed_bytes, 0);
+
+        // Error paths after reservation immediately release both ledger and governor claims.
+        let spoof_err = execute_fetch(
+            &env,
+            &loopback_url(port, "/spoof.png"),
+            FetchOptions {
+                method: FetchMethod::Get,
+                deadline_at: Instant::now() + MAX_FETCH_DEADLINE,
+                max_per_request: MAX_FETCH_DEADLINE,
+                enforce_same_origin: None,
+                allow_images: true,
+                rewrite_github_blob: true,
+            },
+        )
+        .expect_err("spoofed image must fail");
+        assert_eq!(spoof_err.code(), "invalid_image");
+        assert_eq!(ledger.inflight_bytes(), 0);
+        assert_eq!(gov.snapshot().claimed_bytes, 0);
+
+        let nul_err = execute_fetch(
+            &env,
+            &loopback_url(port, "/nul.txt"),
+            FetchOptions {
+                method: FetchMethod::Get,
+                deadline_at: Instant::now() + MAX_FETCH_DEADLINE,
+                max_per_request: MAX_FETCH_DEADLINE,
+                enforce_same_origin: None,
+                allow_images: true,
+                rewrite_github_blob: true,
+            },
+        )
+        .expect_err("text payload with NUL byte must fail");
+        assert_eq!(nul_err.code(), "unsupported_content_type");
+        assert_eq!(ledger.inflight_bytes(), 0);
+        assert_eq!(gov.snapshot().claimed_bytes, 0);
+
+        handle.join().expect("server thread finished");
+    }
+
+    #[test]
+    fn t_f46b_3_github_blob_rewrite_honors_flag_with_same_origin() {
+        let ledger = WebRamLedger::new();
+        let gov = test_governor();
+        let policy = SsrfPolicy::default();
+        let env = FetchEnv::for_test(&ledger, &gov, policy, policy, Some(16 * 1024 * 1024));
+        let blob_url = "https://github.com/five-zombie/mcp-stio/blob/main/README.md";
+        let origin = validate_url_with_policy(blob_url, policy).expect("valid github origin");
+
+        // With rewrite enabled and same-origin enforced, github.com -> raw.githubusercontent.com fails pre-DNS.
+        let mut rewrite_hosts = Vec::new();
+        let err_rewrite = execute_fetch_with_resolver(
+            &env,
+            blob_url,
+            FetchOptions {
+                method: FetchMethod::Get,
+                deadline_at: Instant::now() + MAX_FETCH_DEADLINE,
+                max_per_request: MAX_FETCH_DEADLINE,
+                enforce_same_origin: Some(&origin),
+                allow_images: false,
+                rewrite_github_blob: true,
+            },
+            |host, _port| {
+                rewrite_hosts.push(host.to_string());
+                Err(OutboundError::Dns("unexpected resolve".to_string()))
+            },
+        )
+        .expect_err("rewrite under same-origin constraint must fail with cross_origin_redirect");
+        assert_eq!(err_rewrite.code(), "cross_origin_redirect");
+        assert!(rewrite_hosts.is_empty());
+
+        // With rewrite disabled (web.crawl mode), github.com stays same-origin and reaches the resolver.
+        let mut no_rewrite_hosts = Vec::new();
+        let err_no_rewrite = execute_fetch_with_resolver(
+            &env,
+            blob_url,
+            FetchOptions {
+                method: FetchMethod::Get,
+                deadline_at: Instant::now() + MAX_FETCH_DEADLINE,
+                max_per_request: MAX_FETCH_DEADLINE,
+                enforce_same_origin: Some(&origin),
+                allow_images: false,
+                rewrite_github_blob: false,
+            },
+            |host, _port| {
+                no_rewrite_hosts.push(host.to_string());
+                Err(OutboundError::Dns("offline test sentinel".to_string()))
+            },
+        )
+        .expect_err("offline resolver sentinel returns io_error");
+        assert_eq!(err_no_rewrite.code(), "io_error");
+        assert_eq!(no_rewrite_hosts, vec!["github.com"]);
+        assert_eq!(ledger.inflight_bytes(), 0);
     }
 }
