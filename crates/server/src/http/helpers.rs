@@ -50,7 +50,7 @@ pub(super) fn is_active_persisted_session(
     session_id: &str,
     now: i64,
 ) -> Result<bool, String> {
-    let conn = mcp_studio_core::lock(&state.runtime.db);
+    let conn = crate::timing::lock_db_timed(&state.runtime.db);
     mcp_studio_storage::mcp_sessions::get_session(conn.conn(), workspace_id, session_id)
         .map(|opt| opt.is_some_and(|rec| rec.expires_at > now))
         .map_err(|e| {
@@ -63,7 +63,7 @@ pub(super) fn peek_single_session_id(
     principal: &auth::Principal,
     now: i64,
 ) -> Result<Option<String>, String> {
-    let conn = mcp_studio_core::lock(&state.runtime.db);
+    let conn = crate::timing::lock_db_timed(&state.runtime.db);
     mcp_studio_storage::mcp_sessions::peek_active_single_session(
         conn.conn(),
         "workspace",
@@ -92,7 +92,7 @@ pub(super) fn resolve_and_maintain_single_session(
     now: i64,
 ) -> Result<(String, bool), String> {
     let res = {
-        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let conn = crate::timing::lock_db_timed(&state.runtime.db);
         mcp_studio_storage::mcp_sessions::resolve_workspace_single_session(
             conn.conn(),
             &principal.workspace_id,
@@ -136,7 +136,7 @@ pub(super) fn maintain_body_uuid_session(
     now: i64,
 ) {
     let reopened = {
-        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let conn = crate::timing::lock_db_timed(&state.runtime.db);
         let reopened =
             match mcp_studio_storage::mcp_sessions::expire_idle_sessions(conn.conn(), now) {
                 Ok((_, pairs)) => pairs,
@@ -283,7 +283,7 @@ pub(super) fn extract_body_session_id(body: &[u8]) -> BodySessionId {
 pub(crate) fn resource_base(state: &AppState, workspace_id: &str) -> Result<String, String> {
     let port = state.control.supervisor.actual_port(workspace_id);
     {
-        let db = mcp_studio_core::lock(&state.runtime.db);
+        let db = crate::timing::lock_db_timed(&state.runtime.db);
         match mcp_studio_storage::tunnels::get_config(db.conn(), workspace_id) {
             Ok(Some(t)) if t.provider != "none" => {
                 if let Some(pub_url) = t.public_url.as_deref()
@@ -478,7 +478,7 @@ pub(super) fn check_lsp_exec_gate(
     now: i64,
 ) -> Result<(), AuthDenied> {
     let ws_sym_mode = {
-        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let conn = crate::timing::lock_db_timed(&state.runtime.db);
         match mcp_studio_storage::workspaces::get(conn.conn(), workspace_id) {
             Ok(ws) => ws.map(|w| w.symbol_source),
             Err(e) => {
@@ -507,7 +507,7 @@ pub(super) fn check_lsp_exec_gate(
         let delegated = if session_id.trim().is_empty() {
             false
         } else {
-            let conn = mcp_studio_core::lock(&state.runtime.db);
+            let conn = crate::timing::lock_db_timed(&state.runtime.db);
             match mcp_studio_storage::mcp_sessions::has_lsp_exec_delegate(
                 conn.conn(),
                 workspace_id,
@@ -558,7 +558,7 @@ pub(super) fn check_knowledge_write_gate(
     let delegated = if session_id.trim().is_empty() {
         false
     } else {
-        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let conn = crate::timing::lock_db_timed(&state.runtime.db);
         match crate::tools::can_knowledge_write_conn(
             conn.conn(),
             workspace_id,
@@ -604,7 +604,7 @@ pub(super) fn check_ticket_create_gate(
     let delegated = if session_id.trim().is_empty() {
         false
     } else {
-        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let conn = crate::timing::lock_db_timed(&state.runtime.db);
         match crate::tools::can_ticket_create_conn(conn.conn(), workspace_id, Some(session_id), now)
         {
             Ok(v) => v,
@@ -798,7 +798,7 @@ pub(super) fn build_active_profile_resource(
         profiling_skipped,
         user_profile_skipped,
     ) = {
-        let db = mcp_studio_core::lock(&runtime.db);
+        let db = crate::timing::lock_db_timed(&runtime.db);
         let u = mcp_studio_storage::profile::get_user_profile(db.conn()).map_err(|e| {
             runtime
                 .metrics
@@ -893,7 +893,7 @@ pub(super) fn workspace_identity(
     runtime: &ToolRuntime,
     workspace_id: &str,
 ) -> Result<(String, String, String, String), String> {
-    let db = mcp_studio_core::lock(&runtime.db);
+    let db = crate::timing::lock_db_timed(&runtime.db);
     let session_hint = "Session contract: every tool call requires `session_id` (string UUID or null). Pass `session_id: null` ONLY on your first tool call to claim a new session UUID; thereafter ALWAYS pass that exact returned `session_id` UUID on every subsequent tool call.";
     let default_kdir = crate::knowledges::KNOWLEDGES_DIR;
     match mcp_studio_storage::workspaces::get(db.conn(), workspace_id) {
@@ -1037,7 +1037,7 @@ pub(super) fn workspace_headers(
     runtime: &ToolRuntime,
     workspace_id: &str,
 ) -> Result<WorkspaceHeaderPolicy, (mcp::HandleResult, String)> {
-    let db = mcp_studio_core::lock(&runtime.db);
+    let db = crate::timing::lock_db_timed(&runtime.db);
     let ws = match mcp_studio_storage::workspaces::get(db.conn(), workspace_id) {
         Ok(Some(ws)) => ws,
         Ok(None) => {

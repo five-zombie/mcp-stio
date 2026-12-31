@@ -222,7 +222,7 @@ pub fn challenge_for_context(
     is_public: Option<bool>,
 ) -> Option<String> {
     let oauth_active = {
-        let conn = mcp_studio_core::lock(&rt.db);
+        let conn = crate::timing::lock_db_timed(&rt.db);
         repo::workspace_has_oauth_enabled(conn.conn(), workspace_id, is_public).unwrap_or(false)
     };
     if oauth_active {
@@ -273,7 +273,7 @@ pub async fn authenticate(
 ) -> AuthResult {
     let is_public = is_public_request(headers);
     let methods = {
-        let conn = mcp_studio_core::lock(&rt.db);
+        let conn = crate::timing::lock_db_timed(&rt.db);
         match repo::workspace_auth_mode(conn.conn(), workspace_id) {
             Ok(Some(_)) => match repo::list_auth_methods(conn.conn(), workspace_id) {
                 Ok(m) => m,
@@ -351,7 +351,7 @@ pub async fn authenticate(
 
             if route_to_bearer {
                 let check = {
-                    let conn = mcp_studio_core::lock(&rt.db);
+                    let conn = crate::timing::lock_db_timed(&rt.db);
                     repo::verify_token(conn.conn(), &raw, now, &rt.token_pepper)
                 };
                 match check {
@@ -574,9 +574,12 @@ pub fn protected_resource_metadata(
     workspace_id: &str,
     resource_base: &str,
 ) -> Option<Value> {
-    let oauth_on =
-        repo::workspace_has_oauth_enabled(mcp_studio_core::lock(&rt.db).conn(), workspace_id, None)
-            .ok()?;
+    let oauth_on = repo::workspace_has_oauth_enabled(
+        crate::timing::lock_db_timed(&rt.db).conn(),
+        workspace_id,
+        None,
+    )
+    .ok()?;
     if !oauth_on {
         return None;
     }
@@ -878,7 +881,7 @@ pub async fn verify_cf_access_header_with_state(
     now: i64,
 ) -> Result<(), AuthDenied> {
     let cf_cfg = {
-        let db = mcp_studio_core::lock(&state.runtime.db);
+        let db = crate::timing::lock_db_timed(&state.runtime.db);
         let Ok(Some(tcfg)) = mcp_studio_storage::tunnels::get_config(db.conn(), workspace_id)
         else {
             return Ok(());

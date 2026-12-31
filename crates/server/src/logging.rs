@@ -434,6 +434,11 @@ impl Logger {
         }
     }
 
+    /// Returns whether logs at `level` meet the configured global threshold.
+    pub fn is_enabled(&self, level: Level) -> bool {
+        level >= self.min
+    }
+
     pub fn debug(&self, msg: &str, fields: &[Field]) {
         self.log(Level::Debug, msg, fields);
     }

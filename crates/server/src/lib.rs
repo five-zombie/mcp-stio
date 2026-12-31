@@ -36,6 +36,7 @@ pub mod raw_assets_api;
 pub mod raw_assets_extract;
 pub mod resources;
 pub mod tickets_api;
+pub(crate) mod timing;
 pub mod tls;
 pub mod tools;
 pub mod tunnel;

@@ -14,6 +14,20 @@ use super::{
     ticket_owned_by,
 };
 
+struct PhaseTimerGuard<'a> {
+    map: &'a std::sync::Mutex<
+        std::collections::HashMap<String, (Arc<crate::timing::McpPhaseTimer>, std::time::Instant)>,
+    >,
+    call_id: String,
+}
+
+impl Drop for PhaseTimerGuard<'_> {
+    fn drop(&mut self) {
+        let mut timers = mcp_studio_core::lock(self.map);
+        timers.remove(&self.call_id);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootReplaySummary {
     pub policy: mcp_studio_core::queue::ReplayPolicy,
@@ -141,9 +155,29 @@ impl ToolRuntime {
     /// Execute the job on a worker: persist status (queued→running→final) in
     /// `tool_calls` and `durable_queue_jobs`, run the handler, return the result.
     pub(super) async fn execute_sync(self: &Arc<Self>, job: Job) -> Result<Value, ToolFailure> {
+        let timer_opt = {
+            let mut timers = mcp_studio_core::lock(&self.phase_timers);
+            timers.remove(&job.call_id)
+        };
+        if let Some((timer, enqueued_at)) = timer_opt {
+            timer.add_queue_wait(enqueued_at.elapsed());
+            crate::timing::scope_mcp_timer(Arc::clone(&timer), || {
+                let exec_timer = Arc::clone(&timer);
+                async move {
+                    let _exec_span = exec_timer.span(crate::timing::McpPhaseTimer::add_exec);
+                    self.execute_sync_inner(job).await
+                }
+            })
+            .await
+        } else {
+            self.execute_sync_inner(job).await
+        }
+    }
+
+    async fn execute_sync_inner(self: &Arc<Self>, job: Job) -> Result<Value, ToolFailure> {
         let now = now_ms();
         {
-            let conn = mcp_studio_core::lock(&self.db);
+            let conn = crate::timing::lock_db_timed(&self.db);
             repo::mark_tool_call(conn.conn(), &job.call_id, "running", None, now)
                 .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
             if mcp_studio_storage::queue::mark_running(conn.conn(), &job.call_id, now).is_err() {
@@ -232,8 +266,29 @@ impl ToolRuntime {
                     let sid = job.session_id.clone();
                     let args = job.args.clone();
                     let call_id = job.call_id.clone();
+                    let blocking_timer = crate::timing::current_mcp_timer();
                     match tokio::task::spawn_blocking(move || {
-                        rt.dispatch_args(&ws_id, &tool, &agent_id, sid.as_deref(), &args, &call_id)
+                        if let Some(t) = blocking_timer {
+                            crate::timing::scope_blocking_mcp_timer(t, || {
+                                rt.dispatch_args(
+                                    &ws_id,
+                                    &tool,
+                                    &agent_id,
+                                    sid.as_deref(),
+                                    &args,
+                                    &call_id,
+                                )
+                            })
+                        } else {
+                            rt.dispatch_args(
+                                &ws_id,
+                                &tool,
+                                &agent_id,
+                                sid.as_deref(),
+                                &args,
+                                &call_id,
+                            )
+                        }
                     })
                     .await
                     {
@@ -271,7 +326,7 @@ impl ToolRuntime {
                     entry.total_latency_ms = entry.total_latency_ms.saturating_add(latency_ms);
                     entry.max_latency_ms = entry.max_latency_ms.max(latency_ms);
                 });
-                let conn = mcp_studio_core::lock(&self.db);
+                let conn = crate::timing::lock_db_timed(&self.db);
                 // The tool result has already been executed — a failure to persist
                 // the history must not change the agent's answer, but MUST be visible:
                 // counted as persist_errors (NFR-4 alarm), not swallowed.
@@ -308,7 +363,7 @@ impl ToolRuntime {
                 } else {
                     "failed"
                 };
-                let conn = mcp_studio_core::lock(&self.db);
+                let conn = crate::timing::lock_db_timed(&self.db);
                 if repo::mark_tool_call(conn.conn(), &job.call_id, state, Some(&f.code), now2)
                     .is_err()
                 {
@@ -399,7 +454,7 @@ impl ToolRuntime {
         // Idempotency (T-1.4): isolated per workspace_id.
         if let Some(key) = &idempotency_key {
             let existing = {
-                let conn = mcp_studio_core::lock(&self.db);
+                let conn = crate::timing::lock_db_timed(&self.db);
                 repo::find_by_idempotency(conn.conn(), workspace_id, key)
                     .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
             };
@@ -432,7 +487,7 @@ impl ToolRuntime {
         let payload_json = serde_json::to_string(&tool_args).unwrap_or_else(|_| "{}".into());
         let is_idempotent = mcp_studio_core::queue::is_tool_idempotent(&tool);
         {
-            let conn = mcp_studio_core::lock(&self.db);
+            let conn = crate::timing::lock_db_timed(&self.db);
             repo::insert_tool_call(conn.conn(), &call_row).map_err(|e| match e {
                 TicketError::Duplicate(_) => ToolFailure::new(
                     "idempotency_conflict",
@@ -473,12 +528,21 @@ impl ToolRuntime {
             .queue
             .get()
             .ok_or_else(|| ToolFailure::new("queue_unavailable", "queue has not started"))?;
+        let _phase_timer_guard = crate::timing::current_mcp_timer().map(|timer| {
+            let mut timers = mcp_studio_core::lock(&self.phase_timers);
+            timers.insert(job.call_id.clone(), (timer, std::time::Instant::now()));
+            PhaseTimerGuard {
+                map: &self.phase_timers,
+                call_id: job.call_id.clone(),
+            }
+        });
         let rx = queue
             .submit(job)
             .map_err(|e| ToolFailure::new(e.code(), "backpressure: queue is full"))?;
         let res = rx
             .await
             .unwrap_or_else(|_| Err(ToolFailure::new("cancelled", "worker is gone")));
+        drop(_phase_timer_guard);
         let (error_code, ticket_reject_count) = match &res {
             Ok(_) => (None, None),
             Err(f) => {
@@ -647,7 +711,7 @@ impl ToolRuntime {
             self.require_ticket_create_delegation(workspace_id, session_id, now)?;
         }
         let ws_sym_mode = {
-            let conn = mcp_studio_core::lock(&self.db);
+            let conn = crate::timing::lock_db_timed(&self.db);
             mcp_studio_storage::workspaces::get(conn.conn(), workspace_id)
                 .map_err(|e| {
                     self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
@@ -798,7 +862,7 @@ impl ToolRuntime {
             _ => {}
         }
 
-        let conn = mcp_studio_core::lock(&self.db);
+        let conn = crate::timing::lock_db_timed(&self.db);
         let conn = conn.conn();
 
         // Phase 9 (T-9.4 / D29): auto renew_lease when an active session/agent invokes a tool on its own

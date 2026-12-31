@@ -92,7 +92,7 @@ impl ToolRuntime {
         let delta_saved_tokens = delta_saved_bytes / 4;
         let bucket = mcp_studio_core::policy::utc_bucket_day(now_ms);
 
-        let db = mcp_studio_core::lock(&self.db);
+        let db = crate::timing::lock_db_timed(&self.db);
         let cfg = match mcp_studio_storage::workspaces::get_quotas(db.conn(), workspace_id) {
             Ok(cfg) => cfg,
             Err(e) => {

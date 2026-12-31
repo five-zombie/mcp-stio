@@ -19,22 +19,27 @@ pub(super) async fn mcp_post_for(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
+    let timer = crate::timing::current_mcp_timer();
     // Evaluate CORS for browser requests (when an Origin is present). Auth is still required afterwards.
-    let cors_decision = match evaluate_workspace_cors(&state, &workspace_id, &headers, false) {
-        Ok(decision) => decision,
-        Err(detail) => {
-            log_mcp_route(
-                &state,
-                &workspace_id,
-                "POST",
-                "/mcp",
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("cors_policy_error: {detail}"),
-            );
-            return apply_response_headers(
-                db_error_rpc_response(None, "failed to evaluate workspace CORS policy"),
-                &[("Vary".into(), "Origin".into())],
-            );
+    let cors_decision = {
+        let _cors_span =
+            crate::timing::span_if_active(&timer, crate::timing::McpPhaseTimer::add_cors_and_base);
+        match evaluate_workspace_cors(&state, &workspace_id, &headers, false) {
+            Ok(decision) => decision,
+            Err(detail) => {
+                log_mcp_route(
+                    &state,
+                    &workspace_id,
+                    "POST",
+                    "/mcp",
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("cors_policy_error: {detail}"),
+                );
+                return apply_response_headers(
+                    db_error_rpc_response(None, "failed to evaluate workspace CORS policy"),
+                    &[("Vary".into(), "Origin".into())],
+                );
+            }
         }
     };
     if headers.contains_key("origin") && !cors_decision.allowed {
@@ -83,45 +88,51 @@ pub(super) async fn mcp_post_for(
     }
 
     let now = now_ms();
-    let base = match resource_base(&state, &workspace_id) {
-        Ok(b) => b,
-        Err(detail) => {
+    let base = {
+        let _cors_span =
+            crate::timing::span_if_active(&timer, crate::timing::McpPhaseTimer::add_cors_and_base);
+        match resource_base(&state, &workspace_id) {
+            Ok(b) => b,
+            Err(detail) => {
+                log_mcp_route(
+                    &state,
+                    &workspace_id,
+                    "POST",
+                    "/mcp",
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("resource_base_error: {detail}"),
+                );
+                return apply_response_headers(
+                    to_response(mcp::HandleResult::error(
+                        500,
+                        None,
+                        -32603,
+                        "internal server error",
+                    )),
+                    &cors_decision.headers,
+                );
+            }
+        }
+    };
+    // Optional Cloudflare Access JWT edge validation (F17: T-17.3) — additional layer, never replaces workspace auth.
+    let principal = {
+        let _auth_span =
+            crate::timing::span_if_active(&timer, crate::timing::McpPhaseTimer::add_auth);
+        if let Err(d) =
+            auth::verify_cf_access_header_with_state(&state, &workspace_id, &headers, now).await
+        {
+            let st = StatusCode::from_u16(d.status).unwrap_or(StatusCode::UNAUTHORIZED);
             log_mcp_route(
                 &state,
                 &workspace_id,
                 "POST",
                 "/mcp",
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("resource_base_error: {detail}"),
+                st,
+                &format!("cf_access_denied code={} msg={}", d.code, d.message),
             );
-            return apply_response_headers(
-                to_response(mcp::HandleResult::error(
-                    500,
-                    None,
-                    -32603,
-                    "internal server error",
-                )),
-                &cors_decision.headers,
-            );
+            return apply_response_headers(auth_denied(d), &cors_decision.headers);
         }
-    };
-    // Optional Cloudflare Access JWT edge validation (F17: T-17.3) — additional layer, never replaces workspace auth.
-    if let Err(d) =
-        auth::verify_cf_access_header_with_state(&state, &workspace_id, &headers, now).await
-    {
-        let st = StatusCode::from_u16(d.status).unwrap_or(StatusCode::UNAUTHORIZED);
-        log_mcp_route(
-            &state,
-            &workspace_id,
-            "POST",
-            "/mcp",
-            st,
-            &format!("cf_access_denied code={} msg={}", d.code, d.message),
-        );
-        return apply_response_headers(auth_denied(d), &cors_decision.headers);
-    }
-    // Auth before touching the core (F3c): all requests, including initialize.
-    let principal =
+        // Auth before touching the core (F3c): all requests, including initialize.
         match auth::authenticate_with_state(&state, &workspace_id, &headers, now, &base).await {
             AuthResult::Allowed(p) => p,
             AuthResult::Denied(d) => {
@@ -140,9 +151,12 @@ pub(super) async fn mcp_post_for(
                 );
                 return apply_response_headers(auth_denied(d), &cors_decision.headers);
             }
-        };
+        }
+    };
     // Required inbound headers & response headers + per-workspace CORS (F3b/F5).
-    let (require_headers, mut response_headers) =
+    let (require_headers, mut response_headers) = {
+        let _cors_span =
+            crate::timing::span_if_active(&timer, crate::timing::McpPhaseTimer::add_cors_and_base);
         match workspace_headers(&state.runtime, &principal.workspace_id) {
             Ok(pair) => pair,
             Err((err_res, detail)) => {
@@ -158,7 +172,8 @@ pub(super) async fn mcp_post_for(
                 );
                 return apply_response_headers(to_response(err_res), &cors_decision.headers);
             }
-        };
+        }
+    };
     response_headers.extend(cors_decision.headers);
     if let Some(missing) = check_required_headers(&headers, &require_headers) {
         return apply_response_headers(
@@ -195,6 +210,9 @@ pub(super) async fn mcp_post_for(
     // per-handshake rows in SQLite `mcp_sessions` (stateless clients like Gemini Web re-initialize
     // before every tool call; persistent sessions are claimed via `session_id: string | null`).
     if parsed.method == "initialize" {
+        if let Some(ref t) = timer {
+            t.set_rpc_label("initialize");
+        }
         if parsed.is_notification {
             return apply_response_headers(
                 to_response(mcp::HandleResult::error(
@@ -247,73 +265,77 @@ pub(super) async fn mcp_post_for(
                     );
                 }
             };
-        let pinned_single_sid = if principal.single_session {
-            match resolve_and_maintain_single_session(
-                &state,
-                &principal,
-                req_agent_id_header.as_deref(),
-                now,
-            ) {
-                Ok((sid, _)) => Some(sid),
-                Err(msg) => {
-                    return apply_response_headers(
-                        to_response(mcp::HandleResult::error(
-                            500,
-                            parsed.req_id.as_ref(),
-                            -32603,
-                            &format!("failed to resolve single session: {msg}"),
-                        )),
-                        &response_headers,
-                    );
-                }
-            }
-        } else {
-            if let BodySessionId::Uuid(ref uuid) = body_session {
-                match is_active_persisted_session(&state, &principal.workspace_id, uuid, now) {
-                    Ok(true) => {}
-                    Ok(false) => {
+        let pinned_single_sid = {
+            let _session_span =
+                crate::timing::span_if_active(&timer, crate::timing::McpPhaseTimer::add_session);
+            if principal.single_session {
+                match resolve_and_maintain_single_session(
+                    &state,
+                    &principal,
+                    req_agent_id_header.as_deref(),
+                    now,
+                ) {
+                    Ok((sid, _)) => Some(sid),
+                    Err(msg) => {
                         return apply_response_headers(
                             to_response(mcp::HandleResult::error(
-                                400,
+                                500,
                                 parsed.req_id.as_ref(),
-                                -32602,
-                                &format!(
-                                    "unknown or expired session_id '{uuid}'; pass session_id: null on your first tools/call to claim a server-issued session"
-                                ),
+                                -32603,
+                                &format!("failed to resolve single session: {msg}"),
                             )),
                             &response_headers,
                         );
                     }
-                    Err(detail) => {
-                        log_mcp_route(
-                            &state,
-                            &workspace_id,
-                            "POST",
-                            "/mcp",
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            &format!("session_lookup_error: {detail}"),
-                        );
-                        return apply_response_headers(
-                            db_error_rpc_response(
-                                parsed.req_id.as_ref(),
-                                "failed to verify persisted session",
-                            ),
-                            &response_headers,
-                        );
-                    }
                 }
-                let agent_label = req_agent_id_header
-                    .clone()
-                    .unwrap_or_else(|| format!("session:{uuid}"));
-                maintain_body_uuid_session(
-                    &state,
-                    &principal.workspace_id,
-                    uuid,
-                    &agent_label,
-                    now,
-                );
+            } else {
+                if let BodySessionId::Uuid(ref uuid) = body_session {
+                    match is_active_persisted_session(&state, &principal.workspace_id, uuid, now) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return apply_response_headers(
+                                to_response(mcp::HandleResult::error(
+                                    400,
+                                    parsed.req_id.as_ref(),
+                                    -32602,
+                                    &format!(
+                                        "unknown or expired session_id '{uuid}'; pass session_id: null on your first tools/call to claim a server-issued session"
+                                    ),
+                                )),
+                                &response_headers,
+                            );
+                        }
+                        Err(detail) => {
+                            log_mcp_route(
+                                &state,
+                                &workspace_id,
+                                "POST",
+                                "/mcp",
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                &format!("session_lookup_error: {detail}"),
+                            );
+                            return apply_response_headers(
+                                db_error_rpc_response(
+                                    parsed.req_id.as_ref(),
+                                    "failed to verify persisted session",
+                                ),
+                                &response_headers,
+                            );
+                        }
+                    }
+                    let agent_label = req_agent_id_header
+                        .clone()
+                        .unwrap_or_else(|| format!("session:{uuid}"));
+                    maintain_body_uuid_session(
+                        &state,
+                        &principal.workspace_id,
+                        uuid,
+                        &agent_label,
+                        now,
+                    );
+                }
+                None
             }
-            None
         };
         let init_res = mcp::initialize_with_identity(
             &state.sessions,
@@ -327,6 +349,8 @@ pub(super) async fn mcp_post_for(
             &binding,
         );
         if let (Some(hsid), Some(psid)) = (init_res.session_id.as_deref(), pinned_single_sid) {
+            let _session_span =
+                crate::timing::span_if_active(&timer, crate::timing::McpPhaseTimer::add_session);
             state
                 .sessions
                 .bind_persistent_id(hsid, &binding, now, psid, true);
@@ -348,6 +372,9 @@ pub(super) async fn mcp_post_for(
 
     // notification (no id) → empty 202.
     if parsed.is_notification {
+        if let Some(ref t) = timer {
+            t.set_rpc_label(format!("notification:{}", parsed.method));
+        }
         log_mcp_route(
             &state,
             &workspace_id,
@@ -367,6 +394,8 @@ pub(super) async fn mcp_post_for(
     }
 
     if parsed.method != "tools/call" {
+        let _session_span =
+            crate::timing::span_if_active(&timer, crate::timing::McpPhaseTimer::add_session);
         if let BodySessionId::Invalid(ref msg) = body_session {
             return apply_response_headers(
                 to_response(mcp::HandleResult::error(
@@ -452,6 +481,9 @@ pub(super) async fn mcp_post_for(
         }
     }
 
+    if let Some(ref t) = timer {
+        t.set_rpc_label(parsed.method.as_str());
+    }
     let mut route_detail = format!("rpc={}", parsed.method);
     let resp = match parsed.method.as_str() {
         "ping" => to_response(mcp::ping_result(parsed.req_id)),
@@ -460,7 +492,7 @@ pub(super) async fn mcp_post_for(
                 return apply_response_headers(auth_denied(d), &response_headers);
             }
             let tool_list_mode = {
-                let conn = mcp_studio_core::lock(&state.runtime.db);
+                let conn = crate::timing::lock_db_timed(&state.runtime.db);
                 match mcp_studio_storage::workspaces::get(conn.conn(), &principal.workspace_id) {
                     Ok(Some(w)) => w.tool_list_mode,
                     Ok(None) => mcp_studio_storage::workspaces::DEFAULT_TOOL_LIST_MODE.to_string(),
@@ -699,6 +731,12 @@ pub(super) async fn mcp_post_for(
             if let (Some(grp), Some(cname)) = (invoked_via.as_deref(), called_name.as_deref()) {
                 route_detail = format!("rpc=tools/call tool={cname} invoked_via={grp}");
             }
+            if let Some(ref t) = timer {
+                match called_name.as_deref() {
+                    Some(cname) => t.set_rpc_label(format!("tools/call:{cname}")),
+                    None => t.set_rpc_label("tools/call"),
+                }
+            }
             let effective_body_session = if invoked_via.is_some() {
                 match extract_args_session_id(effective_params.get("arguments")) {
                     BodySessionId::Missing => body_session,
@@ -719,55 +757,13 @@ pub(super) async fn mcp_post_for(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            let (resolved_existing_sid, replace_stale_header_binding) = if principal.single_session
-            {
-                if let BodySessionId::Invalid(msg) = effective_body_session {
-                    return apply_response_headers(
-                        to_response(mcp::HandleResult::error(
-                            400,
-                            parsed.req_id.as_ref(),
-                            -32602,
-                            &msg,
-                        )),
-                        &response_headers,
-                    );
-                }
-                // Read-only peek so delegation gates see the pinned session without mutating DB on denied calls.
-                let peeked = match peek_single_session_id(&state, &principal, now) {
-                    Ok(sid) => sid,
-                    Err(detail) => {
-                        log_mcp_route(
-                            &state,
-                            &workspace_id,
-                            "POST",
-                            "/mcp",
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            &format!("single_session_peek_error: {detail}"),
-                        );
-                        return apply_response_headers(
-                            db_error_rpc_response(
-                                parsed.req_id.as_ref(),
-                                "failed to verify active single session",
-                            ),
-                            &response_headers,
-                        );
-                    }
-                };
-                (peeked, false)
-            } else {
-                match effective_body_session {
-                    BodySessionId::Missing => {
-                        return apply_response_headers(
-                            to_response(mcp::HandleResult::error(
-                                400,
-                                parsed.req_id.as_ref(),
-                                -32602,
-                                "missing required 'session_id': pass your existing session UUID string, or pass null on your first call to claim a new session",
-                            )),
-                            &response_headers,
-                        );
-                    }
-                    BodySessionId::Invalid(msg) => {
+            let (resolved_existing_sid, replace_stale_header_binding) = {
+                let _session_span = crate::timing::span_if_active(
+                    &timer,
+                    crate::timing::McpPhaseTimer::add_session,
+                );
+                if principal.single_session {
+                    if let BodySessionId::Invalid(msg) = effective_body_session {
                         return apply_response_headers(
                             to_response(mcp::HandleResult::error(
                                 400,
@@ -778,19 +774,108 @@ pub(super) async fn mcp_post_for(
                             &response_headers,
                         );
                     }
-                    BodySessionId::Null => {
-                        if let Some(ref hsid) = req_hdr_sid
-                            && let Some(bound_uuid) =
-                                state.sessions.peek_persistent_id(hsid, &binding, now)
-                        {
+                    // Read-only peek so delegation gates see the pinned session without mutating DB on denied calls.
+                    let peeked = match peek_single_session_id(&state, &principal, now) {
+                        Ok(sid) => sid,
+                        Err(detail) => {
+                            log_mcp_route(
+                                &state,
+                                &workspace_id,
+                                "POST",
+                                "/mcp",
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                &format!("single_session_peek_error: {detail}"),
+                            );
+                            return apply_response_headers(
+                                db_error_rpc_response(
+                                    parsed.req_id.as_ref(),
+                                    "failed to verify active single session",
+                                ),
+                                &response_headers,
+                            );
+                        }
+                    };
+                    (peeked, false)
+                } else {
+                    match effective_body_session {
+                        BodySessionId::Missing => {
+                            return apply_response_headers(
+                                to_response(mcp::HandleResult::error(
+                                    400,
+                                    parsed.req_id.as_ref(),
+                                    -32602,
+                                    "missing required 'session_id': pass your existing session UUID string, or pass null on your first call to claim a new session",
+                                )),
+                                &response_headers,
+                            );
+                        }
+                        BodySessionId::Invalid(msg) => {
+                            return apply_response_headers(
+                                to_response(mcp::HandleResult::error(
+                                    400,
+                                    parsed.req_id.as_ref(),
+                                    -32602,
+                                    &msg,
+                                )),
+                                &response_headers,
+                            );
+                        }
+                        BodySessionId::Null => {
+                            if let Some(ref hsid) = req_hdr_sid
+                                && let Some(bound_uuid) =
+                                    state.sessions.peek_persistent_id(hsid, &binding, now)
+                            {
+                                match is_active_persisted_session(
+                                    &state,
+                                    &principal.workspace_id,
+                                    &bound_uuid,
+                                    now,
+                                ) {
+                                    Ok(true) => (Some(bound_uuid), false),
+                                    Ok(false) => (None, true),
+                                    Err(detail) => {
+                                        log_mcp_route(
+                                            &state,
+                                            &workspace_id,
+                                            "POST",
+                                            "/mcp",
+                                            StatusCode::INTERNAL_SERVER_ERROR,
+                                            &format!("session_lookup_error: {detail}"),
+                                        );
+                                        return apply_response_headers(
+                                            db_error_rpc_response(
+                                                parsed.req_id.as_ref(),
+                                                "failed to verify persisted session",
+                                            ),
+                                            &response_headers,
+                                        );
+                                    }
+                                }
+                            } else {
+                                (None, false)
+                            }
+                        }
+                        BodySessionId::Uuid(uuid) => {
                             match is_active_persisted_session(
                                 &state,
                                 &principal.workspace_id,
-                                &bound_uuid,
+                                &uuid,
                                 now,
                             ) {
-                                Ok(true) => (Some(bound_uuid), false),
-                                Ok(false) => (None, true),
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    return apply_response_headers(
+                                        to_response(mcp::HandleResult::error(
+                                            400,
+                                            parsed.req_id.as_ref(),
+                                            -32602,
+                                            &format!(
+                                                "unknown or expired session_id '{uuid}'; pass session_id: null on your first tools/call to claim a server-issued session"
+                                            ),
+                                        )),
+                                        &response_headers,
+                                    );
+                                }
                                 Err(detail) => {
                                     log_mcp_route(
                                         &state,
@@ -809,50 +894,8 @@ pub(super) async fn mcp_post_for(
                                     );
                                 }
                             }
-                        } else {
-                            (None, false)
+                            (Some(uuid), false)
                         }
-                    }
-                    BodySessionId::Uuid(uuid) => {
-                        match is_active_persisted_session(
-                            &state,
-                            &principal.workspace_id,
-                            &uuid,
-                            now,
-                        ) {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                return apply_response_headers(
-                                    to_response(mcp::HandleResult::error(
-                                        400,
-                                        parsed.req_id.as_ref(),
-                                        -32602,
-                                        &format!(
-                                            "unknown or expired session_id '{uuid}'; pass session_id: null on your first tools/call to claim a server-issued session"
-                                        ),
-                                    )),
-                                    &response_headers,
-                                );
-                            }
-                            Err(detail) => {
-                                log_mcp_route(
-                                    &state,
-                                    &workspace_id,
-                                    "POST",
-                                    "/mcp",
-                                    StatusCode::INTERNAL_SERVER_ERROR,
-                                    &format!("session_lookup_error: {detail}"),
-                                );
-                                return apply_response_headers(
-                                    db_error_rpc_response(
-                                        parsed.req_id.as_ref(),
-                                        "failed to verify persisted session",
-                                    ),
-                                    &response_headers,
-                                );
-                            }
-                        }
-                        (Some(uuid), false)
                     }
                 }
             };
@@ -913,6 +956,8 @@ pub(super) async fn mcp_post_for(
                     None => false,
                 };
             if let Some(name) = called_name.as_deref() {
+                let mut _tc_auth_span =
+                    crate::timing::span_if_active(&timer, crate::timing::McpPhaseTimer::add_auth);
                 let needed_scope = if is_upstream {
                     match state.control.proxy.is_upstream_tool_read_only(
                         &state,
@@ -1028,11 +1073,18 @@ pub(super) async fn mcp_post_for(
                         );
                     }
                 }
+                drop(_tc_auth_span);
                 // Phase 18 (T-18.2): enforce per-workspace resource & rate-budget quotas before queue admission.
-                if let Err(err) = state
-                    .runtime
-                    .check_workspace_quota(&principal.workspace_id, now)
-                {
+                let quota_res = {
+                    let _quota_span = crate::timing::span_if_active(
+                        &timer,
+                        crate::timing::McpPhaseTimer::add_quota,
+                    );
+                    state
+                        .runtime
+                        .check_workspace_quota(&principal.workspace_id, now)
+                };
+                if let Err(err) = quota_res {
                     let v = match err {
                         tools::QuotaCheckError::Exceeded(v) => v,
                         tools::QuotaCheckError::Db(tf) => {
@@ -1070,6 +1122,8 @@ pub(super) async fn mcp_post_for(
                     );
                     return apply_response_headers(quota_exceeded_response(v), &response_headers);
                 }
+                _tc_auth_span =
+                    crate::timing::span_if_active(&timer, crate::timing::McpPhaseTimer::add_auth);
                 // Per-session delegation gate for `knowledge.write` & mutating `memory.*` tools (token scope alone is not enough).
                 if matches!(
                     name,
@@ -1147,66 +1201,74 @@ pub(super) async fn mcp_post_for(
                     }
                 }
             }
-            let (effective_session_id, agent_id) = if principal.single_session {
-                let (sid, _) = match resolve_and_maintain_single_session(
-                    &state,
-                    &principal,
-                    req_agent_id_header.as_deref(),
-                    now,
-                ) {
-                    Ok(v) => v,
-                    Err(msg) => {
-                        return apply_response_headers(
-                            to_response(mcp::HandleResult::error(
-                                500,
-                                parsed.req_id.as_ref(),
-                                -32603,
-                                &format!("failed to resolve single session: {msg}"),
-                            )),
-                            &response_headers,
+            let (effective_session_id, agent_id) = {
+                let _session_span = crate::timing::span_if_active(
+                    &timer,
+                    crate::timing::McpPhaseTimer::add_session,
+                );
+                if principal.single_session {
+                    let (sid, _) = match resolve_and_maintain_single_session(
+                        &state,
+                        &principal,
+                        req_agent_id_header.as_deref(),
+                        now,
+                    ) {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            return apply_response_headers(
+                                to_response(mcp::HandleResult::error(
+                                    500,
+                                    parsed.req_id.as_ref(),
+                                    -32603,
+                                    &format!("failed to resolve single session: {msg}"),
+                                )),
+                                &response_headers,
+                            );
+                        }
+                    };
+                    if let Some(ref hsid) = req_hdr_sid {
+                        state
+                            .sessions
+                            .bind_persistent_id(hsid, &binding, now, sid.clone(), true);
+                    }
+                    let aid = req_agent_id_header
+                        .clone()
+                        .unwrap_or_else(|| format!("session:{sid}"));
+                    (sid, aid)
+                } else {
+                    let (sid, newly_claimed) = match resolved_existing_sid {
+                        Some(sid) => (sid, false),
+                        None => {
+                            let candidate = mcp_studio_storage::mcp_sessions::new_uuid();
+                            if let Some(ref hsid) = req_hdr_sid
+                                && let Some((bound, newly_bound)) =
+                                    state.sessions.bind_persistent_id(
+                                        hsid,
+                                        &binding,
+                                        now,
+                                        candidate.clone(),
+                                        replace_stale_header_binding,
+                                    )
+                            {
+                                (bound, newly_bound)
+                            } else {
+                                (candidate, true)
+                            }
+                        }
+                    };
+                    let aid = req_agent_id_header
+                        .clone()
+                        .unwrap_or_else(|| format!("session:{sid}"));
+                    maintain_body_uuid_session(&state, &principal.workspace_id, &sid, &aid, now);
+                    if newly_claimed {
+                        state.control.publish_event(
+                            "workspace.session_updated",
+                            serde_json::json!({ "workspace_id": principal.workspace_id })
+                                .to_string(),
                         );
                     }
-                };
-                if let Some(ref hsid) = req_hdr_sid {
-                    state
-                        .sessions
-                        .bind_persistent_id(hsid, &binding, now, sid.clone(), true);
+                    (sid, aid)
                 }
-                let aid = req_agent_id_header
-                    .clone()
-                    .unwrap_or_else(|| format!("session:{sid}"));
-                (sid, aid)
-            } else {
-                let (sid, newly_claimed) = match resolved_existing_sid {
-                    Some(sid) => (sid, false),
-                    None => {
-                        let candidate = mcp_studio_storage::mcp_sessions::new_uuid();
-                        if let Some(ref hsid) = req_hdr_sid
-                            && let Some((bound, newly_bound)) = state.sessions.bind_persistent_id(
-                                hsid,
-                                &binding,
-                                now,
-                                candidate.clone(),
-                                replace_stale_header_binding,
-                            )
-                        {
-                            (bound, newly_bound)
-                        } else {
-                            (candidate, true)
-                        }
-                    }
-                };
-                let aid = req_agent_id_header
-                    .clone()
-                    .unwrap_or_else(|| format!("session:{sid}"));
-                maintain_body_uuid_session(&state, &principal.workspace_id, &sid, &aid, now);
-                if newly_claimed {
-                    state.control.publish_event(
-                        "workspace.session_updated",
-                        serde_json::json!({ "workspace_id": principal.workspace_id }).to_string(),
-                    );
-                }
-                (sid, aid)
             };
             let call_started = std::time::Instant::now();
             let before_saved = {
@@ -1236,17 +1298,37 @@ pub(super) async fn mcp_post_for(
                         });
                     let st_bg = state.clone();
                     let ws_bg = principal.workspace_id.clone();
-                    let res = tokio::task::spawn_blocking(move || {
-                        st_bg.control.proxy.call_upstream_tool(
-                            &st_bg,
-                            &ws_bg,
-                            &name,
-                            &args,
-                            idem.as_deref(),
-                            now,
-                        )
-                    })
-                    .await;
+                    let res = {
+                        let _exec_span = crate::timing::span_if_active(
+                            &timer,
+                            crate::timing::McpPhaseTimer::add_exec,
+                        );
+                        let blocking_timer = crate::timing::current_mcp_timer();
+                        tokio::task::spawn_blocking(move || {
+                            if let Some(t) = blocking_timer {
+                                crate::timing::scope_blocking_mcp_timer(t, || {
+                                    st_bg.control.proxy.call_upstream_tool(
+                                        &st_bg,
+                                        &ws_bg,
+                                        &name,
+                                        &args,
+                                        idem.as_deref(),
+                                        now,
+                                    )
+                                })
+                            } else {
+                                st_bg.control.proxy.call_upstream_tool(
+                                    &st_bg,
+                                    &ws_bg,
+                                    &name,
+                                    &args,
+                                    idem.as_deref(),
+                                    now,
+                                )
+                            }
+                        })
+                        .await
+                    };
                     let dur_ms = call_started.elapsed().as_millis() as u64;
                     match res {
                         Ok(Ok(mut val)) => {
@@ -1257,30 +1339,42 @@ pub(super) async fn mcp_post_for(
                                 );
                             }
                             let out_bytes = val.to_string().len();
-                            state.runtime.record_tool_usage_analytics(
-                                &principal.workspace_id,
-                                &agent_id,
-                                &effective_session_id,
-                                body.len(),
-                                out_bytes,
-                                0,
-                                dur_ms,
-                                now_ms(),
-                            );
+                            {
+                                let _analytics_span = crate::timing::span_if_active(
+                                    &timer,
+                                    crate::timing::McpPhaseTimer::add_analytics,
+                                );
+                                state.runtime.record_tool_usage_analytics(
+                                    &principal.workspace_id,
+                                    &agent_id,
+                                    &effective_session_id,
+                                    body.len(),
+                                    out_bytes,
+                                    0,
+                                    dur_ms,
+                                    now_ms(),
+                                );
+                            }
                             to_response(mcp::HandleResult::ok(parsed.req_id.as_ref(), val))
                         }
                         Ok(Err(e)) => {
                             let msg = format!("{}: {}", e.code, e.message);
-                            state.runtime.record_tool_usage_analytics(
-                                &principal.workspace_id,
-                                &agent_id,
-                                &effective_session_id,
-                                body.len(),
-                                msg.len(),
-                                0,
-                                dur_ms,
-                                now_ms(),
-                            );
+                            {
+                                let _analytics_span = crate::timing::span_if_active(
+                                    &timer,
+                                    crate::timing::McpPhaseTimer::add_analytics,
+                                );
+                                state.runtime.record_tool_usage_analytics(
+                                    &principal.workspace_id,
+                                    &agent_id,
+                                    &effective_session_id,
+                                    body.len(),
+                                    msg.len(),
+                                    0,
+                                    dur_ms,
+                                    now_ms(),
+                                );
+                            }
                             to_response(mcp::HandleResult {
                                 status: 200,
                                 body: serde_json::json!({
@@ -1320,33 +1414,45 @@ pub(super) async fn mcp_post_for(
                         .get("arguments")
                         .cloned()
                         .unwrap_or_else(|| serde_json::json!({}));
-                    let upstream_tools = state.control.proxy.aggregated_tools_json(
-                        &state,
-                        &principal.workspace_id,
-                        &principal.scopes,
-                    );
-                    let res = tools::groups::tools_schema_json(
-                        &state.runtime,
-                        &principal.workspace_id,
-                        &principal.scopes,
-                        &args,
-                        &upstream_tools,
-                    );
+                    let res = {
+                        let _exec_span = crate::timing::span_if_active(
+                            &timer,
+                            crate::timing::McpPhaseTimer::add_exec,
+                        );
+                        let upstream_tools = state.control.proxy.aggregated_tools_json(
+                            &state,
+                            &principal.workspace_id,
+                            &principal.scopes,
+                        );
+                        tools::groups::tools_schema_json(
+                            &state.runtime,
+                            &principal.workspace_id,
+                            &principal.scopes,
+                            &args,
+                            &upstream_tools,
+                        )
+                    };
                     let dur_ms = call_started.elapsed().as_millis() as u64;
                     let out_bytes = match &res {
                         Ok(v) => v.to_string().len(),
                         Err(e) => e.message.len(),
                     };
-                    state.runtime.record_tool_usage_analytics(
-                        &principal.workspace_id,
-                        &agent_id,
-                        &effective_session_id,
-                        body.len(),
-                        out_bytes,
-                        0,
-                        dur_ms,
-                        now_ms(),
-                    );
+                    {
+                        let _analytics_span = crate::timing::span_if_active(
+                            &timer,
+                            crate::timing::McpPhaseTimer::add_analytics,
+                        );
+                        state.runtime.record_tool_usage_analytics(
+                            &principal.workspace_id,
+                            &agent_id,
+                            &effective_session_id,
+                            body.len(),
+                            out_bytes,
+                            0,
+                            dur_ms,
+                            now_ms(),
+                        );
+                    }
                     match res {
                         Err(e) if e.code == "tool_denied" => auth_denied(AuthDenied {
                             status: 403,
@@ -1621,16 +1727,22 @@ pub(super) async fn mcp_post_for(
                             .saturating_sub(m.total_patch_bytes)
                     };
                     let delta_saved = after_saved.saturating_sub(before_saved);
-                    state.runtime.record_tool_usage_analytics(
-                        &principal.workspace_id,
-                        &agent_id,
-                        &effective_session_id,
-                        body.len(),
-                        out_bytes,
-                        delta_saved,
-                        dur_ms,
-                        now_ms(),
-                    );
+                    {
+                        let _analytics_span = crate::timing::span_if_active(
+                            &timer,
+                            crate::timing::McpPhaseTimer::add_analytics,
+                        );
+                        state.runtime.record_tool_usage_analytics(
+                            &principal.workspace_id,
+                            &agent_id,
+                            &effective_session_id,
+                            body.len(),
+                            out_bytes,
+                            delta_saved,
+                            dur_ms,
+                            now_ms(),
+                        );
+                    }
                     to_response_with_notices(
                         parsed.req_id,
                         res,

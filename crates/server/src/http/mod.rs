@@ -714,7 +714,7 @@ fn evaluate_workspace_cors(
 ) -> Result<mcp_studio_core::cors::CorsDecision, String> {
     let origin = headers.get("origin").and_then(|v| v.to_str().ok());
     let loaded: Result<_, (&'static str, String)> = {
-        let db = mcp_studio_core::lock(&state.runtime.db);
+        let db = crate::timing::lock_db_timed(&state.runtime.db);
         let ws = mcp_studio_storage::workspaces::get(db.conn(), workspace_id)
             .map_err(|err| ("failed to load workspace for CORS policy", err.to_string()));
         ws.and_then(|ws| {

@@ -106,6 +106,7 @@ impl ToolRuntime {
             web_test_env_override: Mutex::new(None),
             replay_policy: Mutex::new(mcp_studio_core::queue::ReplayPolicy::None),
             boot_replay: Mutex::new(None),
+            phase_timers: Mutex::new(HashMap::new()),
             queue: OnceLock::new(),
         });
         let weak_rt = Arc::downgrade(&rt);
@@ -355,7 +356,7 @@ impl ToolRuntime {
         ctx: &mcp_studio_core::policy::PolicyContext<'_>,
     ) -> Result<mcp_studio_core::policy::PolicyDecision, ToolFailure> {
         let raw = {
-            let db = mcp_studio_core::lock(&self.db);
+            let db = crate::timing::lock_db_timed(&self.db);
             mcp_studio_storage::workspaces::get_policy_dsl(db.conn(), workspace_id).map_err(
                 |e| {
                     self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
@@ -385,7 +386,7 @@ impl ToolRuntime {
     ) -> Result<(), QuotaCheckError> {
         let bucket = mcp_studio_core::policy::utc_bucket_day(now_ms);
         let (cfg, daily_tokens, index_symbols) = {
-            let db = mcp_studio_core::lock(&self.db);
+            let db = crate::timing::lock_db_timed(&self.db);
             let cfg = mcp_studio_storage::workspaces::get_quotas(db.conn(), workspace_id).map_err(
                 |e| {
                     self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
@@ -482,7 +483,7 @@ impl ToolRuntime {
     /// Read the active Git branch name from `<project_dir>/.git/HEAD` if available.
     pub fn workspace_git_branch(&self, workspace_id: &str) -> Result<Option<String>, ToolFailure> {
         let Some(project_dir) = ({
-            let db = mcp_studio_core::lock(&self.db);
+            let db = crate::timing::lock_db_timed(&self.db);
             workspace_project_dir(db.conn(), workspace_id).inspect_err(|_| {
                 self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
             })?

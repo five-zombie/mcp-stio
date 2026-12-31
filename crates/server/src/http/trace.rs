@@ -234,29 +234,55 @@ pub(super) async fn trace_mcp_http(
     let ts_ms = now_ms();
     let method = req.method().as_str().to_string();
     let path = req.uri().path().to_string();
+    let timer = (method == "POST" && path == "/mcp").then(crate::timing::McpPhaseTimer::new);
     let query = req.uri().query().map(redact_query_string);
-    let request_headers = capture_headers(req.headers());
-    let req_ct = req
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
 
-    let (parts, body) = req.into_parts();
-    let max_read = state.max_body.saturating_add(2);
-    let (req_bytes, read_overflow) = match axum::body::to_bytes(body, max_read).await {
-        Ok(b) => (b, false),
-        Err(_) => (axum::body::Bytes::new(), true),
-    };
+    let (
+        request_headers,
+        req_ct,
+        parts,
+        req_bytes,
+        read_overflow,
+        request_body_bytes,
+        req_raw_capture,
+    ) = {
+        let _trace_span =
+            crate::timing::span_if_active(&timer, crate::timing::McpPhaseTimer::add_trace);
+        let request_headers = capture_headers(req.headers());
+        let req_ct = req
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
 
-    let request_body_bytes = req_bytes.len();
-    let req_raw_capture = if read_overflow {
-        Vec::new()
-    } else {
-        req_bytes[..req_bytes.len().min(MAX_TRACE_RAW_DEFERRED_BYTES)].to_vec()
+        let (parts, body) = req.into_parts();
+        let max_read = state.max_body.saturating_add(2);
+        let (req_bytes, read_overflow) = match axum::body::to_bytes(body, max_read).await {
+            Ok(b) => (b, false),
+            Err(_) => (axum::body::Bytes::new(), true),
+        };
+
+        let request_body_bytes = req_bytes.len();
+        let req_raw_capture = if read_overflow {
+            Vec::new()
+        } else {
+            req_bytes[..req_bytes.len().min(MAX_TRACE_RAW_DEFERRED_BYTES)].to_vec()
+        };
+        (
+            request_headers,
+            req_ct,
+            parts,
+            req_bytes,
+            read_overflow,
+            request_body_bytes,
+            req_raw_capture,
+        )
     };
 
     let resp = if read_overflow {
+        if let Some(ref t) = timer {
+            t.set_rpc_label("payload_too_large");
+        }
         to_response(mcp::HandleResult::error(
             413,
             None,
@@ -265,75 +291,103 @@ pub(super) async fn trace_mcp_http(
         ))
     } else {
         let rebuilt = Request::from_parts(parts, Body::from(req_bytes));
-        next.run(rebuilt).await
+        if let Some(ref t) = timer {
+            crate::timing::scope_mcp_timer(Arc::clone(t), || next.run(rebuilt)).await
+        } else {
+            next.run(rebuilt).await
+        }
     };
 
     let duration_ms = started.elapsed().as_millis() as u64;
     let status = resp.status().as_u16();
-    let response_headers = capture_headers(resp.headers());
-    let resp_ct = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+    let (resp_parts, resp_bytes) = {
+        let _trace_span =
+            crate::timing::span_if_active(&timer, crate::timing::McpPhaseTimer::add_trace);
+        let response_headers = capture_headers(resp.headers());
+        let resp_ct = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
 
-    let (resp_parts, resp_body) = resp.into_parts();
-    let resp_bytes = axum::body::to_bytes(resp_body, MAX_TRACE_RESPONSE_CAPTURE)
-        .await
-        .unwrap_or_default();
-    let response_body_bytes = resp_bytes.len();
-    let resp_raw_capture =
-        resp_bytes[..resp_bytes.len().min(MAX_TRACE_RAW_DEFERRED_BYTES)].to_vec();
+        let (resp_parts, resp_body) = resp.into_parts();
+        let resp_bytes = axum::body::to_bytes(resp_body, MAX_TRACE_RESPONSE_CAPTURE)
+            .await
+            .unwrap_or_default();
+        let response_body_bytes = resp_bytes.len();
+        let resp_raw_capture =
+            resp_bytes[..resp_bytes.len().min(MAX_TRACE_RAW_DEFERRED_BYTES)].to_vec();
 
-    let trace_id = state.control.request_traces.next_id();
-    let ws_for_build = workspace_id.clone();
-    let build_entry = move || {
-        let rpc_method = extract_rpc_method(&path, &req_raw_capture);
-        let (request_body, req_truncated) = if read_overflow {
-            ("[request body exceeded max_body limit]".to_string(), true)
-        } else {
-            let (body_str, cut) = format_body_preview(&req_raw_capture, req_ct.as_deref());
-            (body_str, cut || request_body_bytes > req_raw_capture.len())
+        let trace_id = state.control.request_traces.next_id();
+        let ws_for_build = workspace_id.clone();
+        let build_entry = move || {
+            let rpc_method = extract_rpc_method(&path, &req_raw_capture);
+            let (request_body, req_truncated) = if read_overflow {
+                ("[request body exceeded max_body limit]".to_string(), true)
+            } else {
+                let (body_str, cut) = format_body_preview(&req_raw_capture, req_ct.as_deref());
+                (body_str, cut || request_body_bytes > req_raw_capture.len())
+            };
+            let (resp_body_str, resp_cut) =
+                format_body_preview(&resp_raw_capture, resp_ct.as_deref());
+            let resp_truncated = resp_cut || response_body_bytes > resp_raw_capture.len();
+            crate::logging::HttpTraceEntry {
+                id: trace_id,
+                ts: crate::logging::iso_timestamp(ts_ms),
+                ts_ms,
+                workspace_id: ws_for_build,
+                method,
+                path,
+                query,
+                rpc_method,
+                status,
+                duration_ms,
+                request_headers,
+                request_body,
+                request_body_bytes,
+                request_body_truncated: req_truncated,
+                response_headers,
+                response_body: resp_body_str,
+                response_body_bytes,
+                response_body_truncated: resp_truncated,
+            }
         };
-        let (resp_body_str, resp_cut) = format_body_preview(&resp_raw_capture, resp_ct.as_deref());
-        let resp_truncated = resp_cut || response_body_bytes > resp_raw_capture.len();
-        crate::logging::HttpTraceEntry {
-            id: trace_id,
-            ts: crate::logging::iso_timestamp(ts_ms),
-            ts_ms,
-            workspace_id: ws_for_build,
-            method,
-            path,
-            query,
-            rpc_method,
-            status,
-            duration_ms,
-            request_headers,
-            request_body,
-            request_body_bytes,
-            request_body_truncated: req_truncated,
-            response_headers,
-            response_body: resp_body_str,
-            response_body_bytes,
-            response_body_truncated: resp_truncated,
+
+        if state.control.has_live_subscribers() {
+            let entry = build_entry();
+            let sse_payload = serde_json::json!({
+                "workspace_id": &workspace_id,
+                "trace": &entry,
+            });
+            state.control.request_traces.record(entry);
+            state
+                .control
+                .publish_event("workspace.trace", sse_payload.to_string());
+        } else {
+            state
+                .control
+                .request_traces
+                .record_deferred(workspace_id.clone(), build_entry);
         }
+
+        (resp_parts, resp_bytes)
     };
 
-    if state.control.has_live_subscribers() {
-        let entry = build_entry();
-        let sse_payload = serde_json::json!({
-            "workspace_id": workspace_id,
-            "trace": &entry,
-        });
-        state.control.request_traces.record(entry);
-        state
-            .control
-            .publish_event("workspace.trace", sse_payload.to_string());
-    } else {
-        state
-            .control
-            .request_traces
-            .record_deferred(workspace_id, build_entry);
+    if let Some(ref t) = timer {
+        let total_us = crate::timing::duration_to_us(started.elapsed());
+        let is_slow = total_us >= crate::timing::SLOW_MCP_REQUEST_THRESHOLD_US;
+        if is_slow || state.control.logger.is_enabled(crate::config::Level::Debug) {
+            let level = if is_slow {
+                crate::config::Level::Info
+            } else {
+                crate::config::Level::Debug
+            };
+            let fields = t.snapshot_fields(&workspace_id, status, total_us);
+            state
+                .control
+                .logger
+                .log(level, "mcp request phase timing", &fields);
+        }
     }
 
     Response::from_parts(resp_parts, Body::from(resp_bytes))

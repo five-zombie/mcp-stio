@@ -174,6 +174,9 @@ pub struct ToolRuntime {
     /// Boot-time durable queue recovery policy & summary (F20: T-20.1).
     replay_policy: Mutex<mcp_studio_core::queue::ReplayPolicy>,
     boot_replay: Mutex<Option<BootReplaySummary>>,
+    /// Active `POST /mcp` phase timers awaiting worker pickup by `call_id` (`T-PERF.0.1`).
+    pub(super) phase_timers:
+        Mutex<HashMap<String, (Arc<crate::timing::McpPhaseTimer>, std::time::Instant)>>,
     pub queue: OnceLock<Arc<Queue>>,
 }
 
