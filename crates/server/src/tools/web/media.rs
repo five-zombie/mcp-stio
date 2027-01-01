@@ -139,13 +139,11 @@ pub(crate) fn decode_text_bytes(bytes: &[u8], content_type: &str) -> Result<Stri
     Ok(String::from_utf8_lossy(bytes).into_owned())
 }
 
-/// Slice `text` by byte `offset` and `limit`, snapping both ends to UTF-8 char boundaries
-/// so multi-byte characters are never split.
-/// Returns `(slice, actual_offset, total_bytes, truncated)`.
-pub(crate) fn slice_utf8_bytes(
+fn slice_utf8_bytes_inner(
     text: &str,
     offset: usize,
     limit: usize,
+    allow_forward_progress: bool,
 ) -> (&str, usize, usize, bool) {
     let total = text.len();
     if offset >= total {
@@ -162,14 +160,36 @@ pub(crate) fn slice_utf8_bytes(
     while end > start && !text.is_char_boundary(end) {
         end -= 1;
     }
-    // Guarantee forward progress if a single multi-byte character is wider than `limit`.
-    if end == start
+    // Guarantee forward progress only for single-page pagination when a character exceeds `limit`.
+    if allow_forward_progress
+        && end == start
         && let Some(ch) = text[start..].chars().next()
     {
         end = start.saturating_add(ch.len_utf8()).min(total);
     }
     let truncated = end < total;
     (&text[start..end], start, total, truncated)
+}
+
+/// Slice `text` by byte `offset` and `limit`, snapping both ends to UTF-8 char boundaries
+/// so multi-byte characters are never split.
+/// Returns `(slice, actual_offset, total_bytes, truncated)`.
+pub(crate) fn slice_utf8_bytes(
+    text: &str,
+    offset: usize,
+    limit: usize,
+) -> (&str, usize, usize, bool) {
+    slice_utf8_bytes_inner(text, offset, limit, true)
+}
+
+/// Strictly slice `text` by byte `offset` and `limit` without exceeding `limit` bytes
+/// (no forward-progress overshoot). Used by `web.crawl` to enforce shared byte budgets.
+pub(crate) fn slice_utf8_bytes_strict(
+    text: &str,
+    offset: usize,
+    limit: usize,
+) -> (&str, usize, usize, bool) {
+    slice_utf8_bytes_inner(text, offset, limit, false)
 }
 
 #[cfg(test)]
@@ -330,5 +350,20 @@ mod tests {
         assert_eq!((s3, off3, trunc3), ("🚀", 3, true));
         let (s4, off4, _, trunc4) = slice_utf8_bytes(text, 99, 10);
         assert_eq!((s4, off4, trunc4), ("", text.len(), false));
+    }
+
+    #[test]
+    fn t_f46b_4_strict_slice_never_exceeds_limit() {
+        let text = "a🚀b";
+        let (s1, off1, total1, trunc1) = slice_utf8_bytes_strict(text, 0, 3);
+        assert_eq!((s1, off1, total1, trunc1), ("a", 0, text.len(), true));
+        let (s2, off2, _, trunc2) = slice_utf8_bytes_strict(text, 1, 2);
+        assert_eq!((s2, off2, trunc2), ("", 1, true));
+        let (s3, off3, _, trunc3) = slice_utf8_bytes_strict(text, 1, 4);
+        assert_eq!((s3, off3, trunc3), ("🚀", 1, true));
+        let (s4, off4, _, trunc4) = slice_utf8_bytes_strict(text, 0, 0);
+        assert_eq!((s4, off4, trunc4), ("", 0, true));
+        let (s5, off5, _, trunc5) = slice_utf8_bytes_strict(text, 0, text.len());
+        assert_eq!((s5, off5, trunc5), (text, 0, false));
     }
 }

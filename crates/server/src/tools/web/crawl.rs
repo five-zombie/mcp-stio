@@ -1,6 +1,7 @@
 //! Bounded, same-origin, in-memory web crawler (`web.crawl`) with a 70-second
 //! total deadline, per-request timeout `min(10s, remaining)`, zero-regex HTML
-//! link extraction, shared text byte budgeting, and partial deadline stops.
+//! link extraction, per-page `offset` with a strict shared `limit` byte budget,
+//! and partial deadline/budget stops.
 
 use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -17,9 +18,10 @@ use super::fetch::{
     FetchBody, FetchEnv, FetchMethod, FetchOptions, execute_fetch_with_resolver, parse_slice_args,
     required_url_arg, system_resolve,
 };
-use super::media::slice_utf8_bytes;
+use super::media::slice_utf8_bytes_strict;
 use super::url::{
-    format_origin, resolve_redirect_url, same_origin, strip_url_fragment, validate_url_with_policy,
+    canonicalize_parsed_url, format_origin, resolve_redirect_url, same_origin,
+    validate_url_with_policy,
 };
 use super::{
     DEFAULT_CRAWL_MAX_DEPTH, DEFAULT_CRAWL_MAX_PAGES, MAX_CRAWL_DEADLINE, MAX_CRAWL_DEPTH_CAP,
@@ -112,6 +114,37 @@ fn extract_href_from_tag(tag_attrs: &str) -> Option<String> {
     None
 }
 
+/// Locate the closing `>` of an opening HTML tag while ignoring `>` inside quoted
+/// attribute values (`'...'` or `"..."` after `=`).
+fn find_tag_end(html: &str, start: usize) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut after_eq = false;
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'=' => after_eq = true,
+                b'"' | b'\'' if after_eq => {
+                    quote = Some(b);
+                    after_eq = false;
+                }
+                b'>' => return Some(i),
+                _ if b.is_ascii_whitespace() => {}
+                _ => after_eq = false,
+            },
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Zero-regex, bounded single-pass HTML `<a href=...>` extractor.
 /// Skips HTML comments (`<!-- ... -->`), `<script>...</script>`, and `<style>...</style>`.
 pub(super) fn extract_html_links(html: &str, max_links: usize) -> Vec<String> {
@@ -133,10 +166,9 @@ pub(super) fn extract_html_links(html: &str, max_links: usize) -> Vec<String> {
             }
             continue;
         }
-        let Some(rel_gt) = html[lt + 1..].find('>') else {
+        let Some(gt) = find_tag_end(html, lt + 1) else {
             break;
         };
-        let gt = lt + 1 + rel_gt;
         let inner = html[lt + 1..gt].trim_start();
         if let Some(after_script) = inner.get(..6).filter(|s| s.eq_ignore_ascii_case("script"))
             && inner
@@ -256,8 +288,8 @@ fn execute_crawl_with_resolver<F>(
 where
     F: FnMut(&str, u16) -> Result<Vec<SocketAddr>, OutboundError>,
 {
-    let start_url = strip_url_fragment(raw_start_url).to_string();
-    let start_parsed = validate_url_with_policy(&start_url, env.initial_policy())?;
+    let start_parsed = validate_url_with_policy(raw_start_url, env.initial_policy())?;
+    let start_url = canonicalize_parsed_url(&start_parsed);
     let origin = format_origin(&start_parsed);
 
     // Reserve memory for the retained crawl text budget up front and drop on return.
@@ -282,6 +314,10 @@ where
         }
         if Instant::now() >= deadline_at {
             deadline_exceeded = true;
+            break;
+        }
+        if remaining_text == 0 {
+            budget_exhausted = true;
             break;
         }
         let Some((current_url, depth)) = queue.pop_front() else {
@@ -318,7 +354,7 @@ where
             }
         };
 
-        visited.insert(resp.final_url.clone());
+        visited.insert(canonicalize_parsed_url(&resp.final_parsed));
         let ok = (200..400).contains(&resp.status);
         let mut links_discovered = 0usize;
         let (content, actual_offset, total_bytes, truncated) = match resp.body {
@@ -336,16 +372,17 @@ where
                         if !same_origin(&start_parsed, &parsed_next) {
                             continue;
                         }
-                        let canonical = strip_url_fragment(&resolved).to_string();
+                        let canonical = canonicalize_parsed_url(&parsed_next);
                         if visited.insert(canonical.clone()) {
                             links_discovered += 1;
                             queue.push_back((canonical, depth + 1));
                         }
                     }
                 }
+                // `opts.offset` applies per crawled page while `opts.limit` bounds total bytes returned.
                 let (slice, off, total, trunc) =
-                    slice_utf8_bytes(&text, opts.offset, remaining_text);
-                if slice.len() == remaining_text && trunc {
+                    slice_utf8_bytes_strict(&text, opts.offset, remaining_text);
+                if trunc {
                     budget_exhausted = true;
                 }
                 remaining_text = remaining_text.saturating_sub(slice.len());
@@ -378,6 +415,8 @@ where
         "deadline_exceeded"
     } else if pages.len() >= opts.max_pages && !queue.is_empty() {
         "max_pages_reached"
+    } else if remaining_text == 0 && !queue.is_empty() {
+        "budget_exhausted"
     } else {
         "completed"
     };
@@ -859,5 +898,197 @@ mod tests {
         assert_eq!(errors[0]["code"], "io_error");
         assert_ne!(errors[0]["code"], "cross_origin_redirect");
         assert_eq!(ledger.inflight_bytes(), 0);
+    }
+
+    #[test]
+    fn t_f46b_4_extract_html_links_handles_quoted_gt_and_stray_text_apostrophe() {
+        let html = r#"
+            <html><body>
+            <a title="a > b" href="/double">Double</a>
+            <a title='x > "y"' href='/single'>Single</a>
+            <script data-gt="1 > 0">var bad = '<a href="/skip-script">';</script>
+            <p>if x < y's value > 0</p>
+            <a href="/after-text">After</a>
+            </body></html>
+        "#;
+        let links = extract_html_links(html, 10);
+        assert_eq!(links, vec!["/double", "/single", "/after-text"]);
+    }
+
+    #[test]
+    fn t_f46b_4_crawl_enforces_strict_utf8_budget_and_stops_when_exhausted() {
+        let server = spawn_crawl_server(6, |req| match req_path(req) {
+            "/emoji" => (
+                200,
+                "OK",
+                vec![("Content-Type", "text/plain".into())],
+                "a🚀b".into(),
+            ),
+            "/only-emoji" => (
+                200,
+                "OK",
+                vec![("Content-Type", "text/plain".into())],
+                "🚀".into(),
+            ),
+            "/p1" => (
+                200,
+                "OK",
+                vec![("Content-Type", "text/html".into())],
+                r#"xx<a href="/p2">p2</a>"#.into(),
+            ),
+            "/p2" => (
+                200,
+                "OK",
+                vec![("Content-Type", "text/html".into())],
+                r#"yy<a href="/p3">p3</a>"#.into(),
+            ),
+            _ => (
+                200,
+                "OK",
+                vec![("Content-Type", "text/html".into())],
+                "should-not-fetch".into(),
+            ),
+        });
+
+        let ledger = WebRamLedger::new();
+        let gov = test_governor();
+        let dev = SsrfPolicy {
+            allow_private_dev: true,
+        };
+        let env = FetchEnv::for_test(&ledger, &gov, dev, dev, Some(16 * 1024 * 1024));
+
+        // Remaining budget (3) cannot fit the 4-byte emoji after 'a'; must not overshoot.
+        let res_emoji = execute_crawl(
+            &env,
+            &loopback_url(server.port, "/emoji"),
+            CrawlOptions {
+                max_depth: 0,
+                max_pages: 1,
+                offset: 0,
+                limit: 3,
+                total_deadline: Duration::from_secs(5),
+                max_per_request: Duration::from_secs(2),
+            },
+        )
+        .expect("emoji crawl succeeds");
+        assert_eq!(res_emoji["text_bytes_returned"], 1);
+        assert_eq!(res_emoji["pages"][0]["content"], "a");
+        assert_eq!(res_emoji["pages"][0]["truncated"], true);
+        assert_eq!(res_emoji["budget_exhausted"], true);
+
+        // Limit smaller than first multi-byte char returns empty slice without exceeding limit.
+        let res_only = execute_crawl(
+            &env,
+            &loopback_url(server.port, "/only-emoji"),
+            CrawlOptions {
+                max_depth: 0,
+                max_pages: 1,
+                offset: 0,
+                limit: 2,
+                total_deadline: Duration::from_secs(5),
+                max_per_request: Duration::from_secs(2),
+            },
+        )
+        .expect("only-emoji crawl succeeds");
+        assert_eq!(res_only["text_bytes_returned"], 0);
+        assert_eq!(res_only["pages"][0]["content"], "");
+        assert_eq!(res_only["pages"][0]["truncated"], true);
+        assert_eq!(res_only["budget_exhausted"], true);
+
+        // Per-page offset=2 skips `xx`/`yy` and yields 20 bytes on /p1 and /p2 each,
+        // exhausting limit=40 before /p3 is fetched.
+        let res_exact = execute_crawl(
+            &env,
+            &loopback_url(server.port, "/p1"),
+            CrawlOptions {
+                max_depth: 2,
+                max_pages: 5,
+                offset: 2,
+                limit: 40,
+                total_deadline: Duration::from_secs(5),
+                max_per_request: Duration::from_secs(2),
+            },
+        )
+        .expect("exact exhaustion crawl succeeds");
+        assert_eq!(res_exact["pages_fetched"], 2);
+        assert_eq!(res_exact["pages"][0]["content"], r#"<a href="/p2">p2</a>"#);
+        assert_eq!(res_exact["pages"][1]["content"], r#"<a href="/p3">p3</a>"#);
+        assert_eq!(res_exact["text_bytes_returned"], 40);
+        assert_eq!(res_exact["budget_exhausted"], true);
+        assert_eq!(res_exact["stopped_reason"], "budget_exhausted");
+        assert_eq!(ledger.inflight_bytes(), 0);
+
+        server.stop();
+    }
+
+    #[test]
+    fn t_f46b_4_crawl_deduplicates_case_and_default_port_urls() {
+        let server = spawn_crawl_server(3, |req| match req_path(req) {
+            "/docs" => {
+                let host_hdr = req
+                    .lines()
+                    .find_map(|l| {
+                        l.strip_prefix("Host: ")
+                            .or_else(|| l.strip_prefix("host: "))
+                    })
+                    .unwrap_or("example.test")
+                    .trim();
+                let port_suffix = host_hdr
+                    .rsplit_once(':')
+                    .map(|(_, p)| format!(":{p}"))
+                    .unwrap_or_default();
+                let body = format!(
+                    r#"<a href="/docs#dup">rel</a><a href="HTTP://Example.TEST{port_suffix}/docs#abs">abs</a><a href="/other">other</a>"#
+                );
+                (200, "OK", vec![("Content-Type", "text/html".into())], body)
+            }
+            _ => (
+                200,
+                "OK",
+                vec![("Content-Type", "text/html".into())],
+                "<p>other-ok</p>".into(),
+            ),
+        });
+
+        let port = server.port;
+        let ledger = WebRamLedger::new();
+        let gov = test_governor();
+        let dev = SsrfPolicy {
+            allow_private_dev: true,
+        };
+        let env = FetchEnv::for_test(&ledger, &gov, dev, dev, Some(16 * 1024 * 1024));
+        let start = format!("HTTP://EXAMPLE.TEST:{port}/docs#top");
+        let addr: SocketAddr = format!("127.0.0.1:{port}")
+            .parse()
+            .expect("valid loopback addr");
+        let res = execute_crawl_with_resolver(
+            &env,
+            &start,
+            CrawlOptions {
+                max_depth: 1,
+                max_pages: 5,
+                offset: 0,
+                limit: 32_768,
+                total_deadline: Duration::from_secs(5),
+                max_per_request: Duration::from_secs(2),
+            },
+            move |_host, _port| Ok(vec![addr]),
+        )
+        .expect("case-insensitive crawl succeeds");
+
+        assert_eq!(res["start_url"], format!("http://example.test:{port}/docs"));
+        assert_eq!(res["pages_fetched"], 2);
+        assert_eq!(
+            res["pages"][0]["url"],
+            format!("http://example.test:{port}/docs")
+        );
+        assert_eq!(
+            res["pages"][1]["url"],
+            format!("http://example.test:{port}/other")
+        );
+        assert_eq!(res["stopped_reason"], "completed");
+        assert_eq!(ledger.inflight_bytes(), 0);
+
+        server.stop();
     }
 }

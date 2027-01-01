@@ -130,6 +130,32 @@ pub fn parse_cgroup_memory_limit_bytes(
     }
 }
 
+/// Parse cgroup v2 `memory.current` content into bytes.
+/// Returns `None` when absent, empty, `"max"`, or non-numeric.
+pub fn parse_cgroup_memory_current_bytes(content: Option<&str>) -> Option<u64> {
+    let s = content?.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("max") {
+        return None;
+    }
+    s.parse::<u64>().ok()
+}
+
+/// Compute remaining headroom for a single cgroup v2 level from its limit,
+/// optional `memory.current`, and conservative `self_rss_bytes` fallback.
+/// Taking `max(memory.current, self_rss_bytes)` avoids over-reporting headroom
+/// when cgroup accounting under-reports or is unavailable.
+pub fn cgroup_level_headroom_bytes(
+    limit_bytes: u64,
+    current_bytes: Option<u64>,
+    self_rss_bytes: u64,
+) -> u64 {
+    let used = match current_bytes {
+        Some(cur) => cur.max(self_rss_bytes),
+        None => self_rss_bytes,
+    };
+    limit_bytes.saturating_sub(used)
+}
+
 fn parse_kib_field(raw: &str) -> Option<u64> {
     raw.split_whitespace().next()?.parse::<u64>().ok()
 }
@@ -300,29 +326,21 @@ pub fn sample_host_metrics() -> HostMetricsSnapshot {
 }
 
 #[cfg(target_os = "linux")]
-fn sample_cgroup_v2_memory_limit() -> Option<u64> {
-    let cgroup_raw = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    let rel = parse_cgroup_v2_rel_path(&cgroup_raw)?;
+fn cgroup_v2_ancestors(root: &std::path::Path, rel: &str) -> Vec<std::path::PathBuf> {
     let trimmed_rel = rel.trim_start_matches('/');
     let mut cur = if trimmed_rel.is_empty() {
-        std::path::PathBuf::from("/sys/fs/cgroup")
+        root.to_path_buf()
     } else {
-        std::path::Path::new("/sys/fs/cgroup").join(trimmed_rel)
+        root.join(trimmed_rel)
     };
-
-    // Walk up the cgroup v2 hierarchy to find the tightest active `memory.high` / `memory.max`.
-    let root = std::path::Path::new("/sys/fs/cgroup");
-    let mut tightest: Option<u64> = None;
+    let mut out = Vec::new();
     loop {
         if !cur.starts_with(root) {
             break;
         }
-        let high = read_optional_telemetry_file(&cur.join("memory.high"));
-        let max = read_optional_telemetry_file(&cur.join("memory.max"));
-        if let Some(lim) = parse_cgroup_memory_limit_bytes(high.as_deref(), max.as_deref()) {
-            tightest = Some(tightest.map_or(lim, |prev| prev.min(lim)));
-        }
-        if cur == root {
+        let is_root = cur == root;
+        out.push(cur.clone());
+        if is_root {
             break;
         }
         match cur.parent() {
@@ -330,7 +348,51 @@ fn sample_cgroup_v2_memory_limit() -> Option<u64> {
             None => break,
         }
     }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn sample_cgroup_v2_memory_limit() -> Option<u64> {
+    let cgroup_raw = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let rel = parse_cgroup_v2_rel_path(&cgroup_raw)?;
+    let root = std::path::Path::new("/sys/fs/cgroup");
+    let mut tightest: Option<u64> = None;
+    // Walk up the cgroup v2 hierarchy to find the tightest active `memory.high` / `memory.max`.
+    for dir in cgroup_v2_ancestors(root, &rel) {
+        let high = read_optional_telemetry_file(&dir.join("memory.high"));
+        let max = read_optional_telemetry_file(&dir.join("memory.max"));
+        if let Some(lim) = parse_cgroup_memory_limit_bytes(high.as_deref(), max.as_deref()) {
+            tightest = Some(tightest.map_or(lim, |prev| prev.min(lim)));
+        }
+    }
     tightest
+}
+
+#[cfg(target_os = "linux")]
+fn cgroup_v2_headroom_at(root: &std::path::Path, rel: &str, self_rss_bytes: u64) -> Option<u64> {
+    let mut tightest: Option<u64> = None;
+    // Pair each ancestor's limit with `memory.current` at that same level to avoid mixing hierarchies.
+    for dir in cgroup_v2_ancestors(root, rel) {
+        let high = read_optional_telemetry_file(&dir.join("memory.high"));
+        let max = read_optional_telemetry_file(&dir.join("memory.max"));
+        if let Some(lim) = parse_cgroup_memory_limit_bytes(high.as_deref(), max.as_deref()) {
+            let cur_raw = read_optional_telemetry_file(&dir.join("memory.current"));
+            let cur = parse_cgroup_memory_current_bytes(cur_raw.as_deref());
+            let headroom = cgroup_level_headroom_bytes(lim, cur, self_rss_bytes);
+            tightest = Some(tightest.map_or(headroom, |prev| prev.min(headroom)));
+        }
+    }
+    tightest
+}
+
+/// Sample the tightest remaining cgroup v2 memory headroom across ancestor levels,
+/// pairing each level's `memory.high`/`memory.max` with its own `memory.current`
+/// (falling back conservatively to `self_rss_bytes`).
+#[cfg(target_os = "linux")]
+pub fn sample_cgroup_v2_memory_headroom(self_rss_bytes: u64) -> Option<u64> {
+    let cgroup_raw = read_optional_telemetry_file(std::path::Path::new("/proc/self/cgroup"))?;
+    let rel = parse_cgroup_v2_rel_path(&cgroup_raw)?;
+    cgroup_v2_headroom_at(std::path::Path::new("/sys/fs/cgroup"), &rel, self_rss_bytes)
 }
 
 /// Safe non-Linux fallback: returns zeroed OS telemetry so `ResourceGovernor` uses static caps.
@@ -340,6 +402,12 @@ pub fn sample_host_metrics() -> HostMetricsSnapshot {
         cpu_cores: cpu_core_count(),
         ..HostMetricsSnapshot::default()
     }
+}
+
+/// Safe non-Linux fallback: no cgroup v2 headroom telemetry available.
+#[cfg(not(target_os = "linux"))]
+pub fn sample_cgroup_v2_memory_headroom(_self_rss_bytes: u64) -> Option<u64> {
+    None
 }
 
 fn now_ms() -> i64 {
@@ -591,5 +659,53 @@ full avg10=3.50 avg60=0.40 avg300=0.00 total=1423779
             tracker.on_error(path, std::io::ErrorKind::PermissionDenied),
             TelemetryLogAction::Log
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn t_f46b_5_cgroup_v2_headroom_prefers_tightest_ancestor_and_falls_back_to_rss() {
+        assert_eq!(
+            parse_cgroup_memory_current_bytes(Some("8192\n")),
+            Some(8192)
+        );
+        assert_eq!(parse_cgroup_memory_current_bytes(Some("max\n")), None);
+        assert_eq!(parse_cgroup_memory_current_bytes(Some("bad")), None);
+        assert_eq!(parse_cgroup_memory_current_bytes(None), None);
+        assert_eq!(cgroup_level_headroom_bytes(500, Some(300), 100), 200);
+        assert_eq!(cgroup_level_headroom_bytes(500, Some(50), 100), 400);
+        assert_eq!(cgroup_level_headroom_bytes(500, None, 100), 400);
+
+        let root = std::env::temp_dir().join(format!(
+            "mcp-studio-cgroup-headroom-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let parent = root.join("user.slice");
+        let child = parent.join("app.service");
+        std::fs::create_dir_all(&child).unwrap();
+
+        // Parent container slice shares 800 bytes across sibling processes (headroom = 200);
+        // child service alone shows 100 bytes under 900 limit (headroom = 800).
+        std::fs::write(parent.join("memory.max"), "1000\n").unwrap();
+        std::fs::write(parent.join("memory.current"), "800\n").unwrap();
+        std::fs::write(child.join("memory.max"), "900\n").unwrap();
+        std::fs::write(child.join("memory.current"), "100\n").unwrap();
+        assert_eq!(
+            cgroup_v2_headroom_at(&root, "/user.slice/app.service", 80),
+            Some(200)
+        );
+
+        // When `memory.current` is absent or invalid, conservatively fall back to `self_rss_bytes`.
+        std::fs::remove_file(parent.join("memory.current")).unwrap();
+        std::fs::write(child.join("memory.current"), "not-a-number\n").unwrap();
+        assert_eq!(
+            cgroup_v2_headroom_at(&root, "/user.slice/app.service", 150),
+            Some(750)
+        );
+
+        std::fs::remove_dir_all(&root).ok();
     }
 }

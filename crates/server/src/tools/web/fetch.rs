@@ -444,9 +444,14 @@ pub(super) fn parse_slice_args(args: &Value) -> Result<(usize, usize), WebError>
             .as_u64()
             .ok_or_else(|| WebError::InvalidParams("limit must be a positive integer".into()))?,
     };
+    if limit_u64 == 0 {
+        return Err(WebError::InvalidParams(
+            "limit must be a positive integer".into(),
+        ));
+    }
     let limit = usize::try_from(limit_u64)
         .unwrap_or(MAX_TEXT_SLICE_BYTES)
-        .clamp(1, MAX_TEXT_SLICE_BYTES);
+        .min(MAX_TEXT_SLICE_BYTES);
     Ok((offset, limit))
 }
 
@@ -1383,5 +1388,35 @@ mod tests {
         assert_eq!(err_no_rewrite.code(), "io_error");
         assert_eq!(no_rewrite_hosts, vec!["github.com"]);
         assert_eq!(ledger.inflight_bytes(), 0);
+    }
+
+    #[test]
+    fn t_f46b_5_parse_slice_args_rejects_zero_limit_and_caps_above_max() {
+        let err = parse_slice_args(&json!({ "limit": 0 }))
+            .expect_err("limit 0 must fail with invalid_params");
+        assert_eq!(err.code(), "invalid_params");
+        assert_eq!(
+            err.to_string(),
+            "invalid parameter: limit must be a positive integer"
+        );
+
+        let ledger = WebRamLedger::new();
+        let gov = test_governor();
+        let policy = SsrfPolicy::default();
+        let env = FetchEnv::for_test(&ledger, &gov, policy, policy, Some(16 * 1024 * 1024));
+        let fetch_err =
+            handle_web_fetch(&env, &json!({ "url": "https://example.test/", "limit": 0 }))
+                .expect_err("web.fetch must reject limit 0");
+        assert_eq!(fetch_err.code, "invalid_params");
+
+        assert_eq!(parse_slice_args(&json!({ "limit": 1 })), Ok((0, 1)));
+        assert_eq!(
+            parse_slice_args(&json!({ "offset": 12, "limit": MAX_TEXT_SLICE_BYTES + 500 })),
+            Ok((12, MAX_TEXT_SLICE_BYTES))
+        );
+        assert_eq!(
+            parse_slice_args(&json!({})),
+            Ok((0, DEFAULT_TEXT_SLICE_BYTES))
+        );
     }
 }

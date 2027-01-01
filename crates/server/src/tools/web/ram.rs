@@ -12,20 +12,19 @@ pub(crate) static SHARED_WEB_RAM_LEDGER: WebRamLedger = WebRamLedger::new();
 
 /// Compute the shared 30% RAM budget for all in-flight `web.*` calls.
 ///
-/// - On Linux (`mem_available_bytes > 0`): uses `min(mem_available_bytes, cgroup_limit - self_rss)`
-///   when a positive cgroup v2 limit is present.
+/// - On Linux (`mem_available_bytes > 0`): uses `min(mem_available_bytes, cgroup_headroom)`
+///   when cgroup v2 headroom telemetry is present (`limit - max(memory.current, self_rss)`).
 /// - On non-Linux or when `/proc/meminfo` fails (`mem_available_bytes == 0`): falls back to
 ///   30% of the remaining governor effective budget (`effective_budget - claimed`).
 pub(crate) fn compute_web_ram_budget_bytes(
     mem_available_bytes: u64,
-    self_rss_bytes: u64,
-    cgroup_limit_bytes: Option<u64>,
+    cgroup_headroom_bytes: Option<u64>,
     governor_effective_budget_bytes: u64,
     governor_claimed_bytes: u64,
 ) -> u64 {
     let available = if mem_available_bytes > 0 {
-        match cgroup_limit_bytes.filter(|&lim| lim > 0) {
-            Some(lim) => mem_available_bytes.min(lim.saturating_sub(self_rss_bytes)),
+        match cgroup_headroom_bytes {
+            Some(headroom) => mem_available_bytes.min(headroom),
             None => mem_available_bytes,
         }
     } else {
@@ -155,11 +154,20 @@ pub(crate) fn reserve_web_ram_with_governor<'a>(
     bytes: u64,
 ) -> Result<WebRamGuard<'a>, WebError> {
     let host = crate::resources::sample_host_metrics();
+    let cgroup_headroom_bytes = if host.mem_available_bytes > 0 && host.cgroup_limit_bytes.is_some()
+    {
+        crate::resources::sample_cgroup_v2_memory_headroom(host.self_rss_bytes).or_else(|| {
+            host.cgroup_limit_bytes
+                .filter(|&lim| lim > 0)
+                .map(|lim| lim.saturating_sub(host.self_rss_bytes))
+        })
+    } else {
+        None
+    };
     let snap = governor.snapshot();
     let budget = compute_web_ram_budget_bytes(
         host.mem_available_bytes,
-        host.self_rss_bytes,
-        host.cgroup_limit_bytes,
+        cgroup_headroom_bytes,
         snap.effective_budget_bytes,
         snap.claimed_bytes,
     );
@@ -172,12 +180,22 @@ mod tests {
 
     #[test]
     fn web_ram_budget_uses_30_percent_and_cgroup_or_governor_fallback() {
-        assert_eq!(compute_web_ram_budget_bytes(1000, 100, None, 240, 0), 300);
+        assert_eq!(compute_web_ram_budget_bytes(1000, None, 240, 0), 300);
+        // Single-process fallback: limit 500 - self_rss 100 = 400 headroom -> 30% = 120.
+        let single_headroom = crate::resources::cgroup_level_headroom_bytes(500, None, 100);
         assert_eq!(
-            compute_web_ram_budget_bytes(1000, 100, Some(500), 240, 0),
+            compute_web_ram_budget_bytes(1000, Some(single_headroom), 240, 0),
             120
         );
-        assert_eq!(compute_web_ram_budget_bytes(0, 0, None, 240, 40), 60);
+        // Multi-process container: memory.current 300 > self_rss 100 -> 200 headroom -> 30% = 60.
+        let multi_headroom = crate::resources::cgroup_level_headroom_bytes(500, Some(300), 100);
+        assert_eq!(
+            compute_web_ram_budget_bytes(1000, Some(multi_headroom), 240, 0),
+            60
+        );
+        // Exhausted cgroup headroom fails closed to 0.
+        assert_eq!(compute_web_ram_budget_bytes(1000, Some(0), 240, 0), 0);
+        assert_eq!(compute_web_ram_budget_bytes(0, None, 240, 40), 60);
     }
 
     #[test]

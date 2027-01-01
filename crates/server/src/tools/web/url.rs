@@ -35,6 +35,20 @@ pub(crate) fn same_origin(a: &ParsedUrl, b: &ParsedUrl) -> bool {
     a.scheme == b.scheme && a.host == b.host && a.port == b.port
 }
 
+/// Canonicalize a parsed HTTP(S) URL for crawl deduplication:
+/// lowercase scheme/host (already normalized by `parse_http_url`), omit default ports 80/443,
+/// strip `#fragment`, and ensure a leading `/` on empty or query-only tails.
+pub(crate) fn canonicalize_parsed_url(parsed: &ParsedUrl) -> String {
+    let path_no_frag = strip_url_fragment(&parsed.path);
+    if path_no_frag.is_empty() {
+        return format!("{}/", format_origin(parsed));
+    }
+    if path_no_frag.starts_with('?') {
+        return format!("{}/{}", format_origin(parsed), path_no_frag);
+    }
+    format!("{}{}", format_origin(parsed), path_no_frag)
+}
+
 /// Normalize dot-segments (`.` and `..`) in a URL path.
 fn normalize_path_segments(path: &str) -> String {
     let leading_slash = path.starts_with('/');
@@ -94,7 +108,11 @@ pub(crate) fn resolve_redirect_url(base: &ParsedUrl, location: &str) -> String {
     if let Some(scheme) = extract_uri_scheme(loc) {
         let rest = &loc[scheme.len()..];
         if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
-            return format!("{}{}", scheme.to_ascii_lowercase(), rest);
+            // Preserve invalid HTTP(S) URLs verbatim so downstream validation rejects them fail-closed.
+            return match mcp_studio_core::proxy::parse_http_url(loc) {
+                Ok(parsed) => canonicalize_parsed_url(&parsed),
+                Err(_) => format!("{}{}", scheme.to_ascii_lowercase(), rest),
+            };
         }
         // Preserve non-HTTP(S) schemes verbatim so URL validation rejects them fail-closed.
         return loc.to_string();
@@ -117,7 +135,12 @@ pub(crate) fn resolve_redirect_url(base: &ParsedUrl, location: &str) -> String {
         } else {
             normalize_path_segments(path_part)
         };
-        return format!("{}://{}{}{}", base.scheme, authority, norm_path, query_part);
+        let candidate = format!("{}://{}{}{}", base.scheme, authority, norm_path, query_part);
+        return match mcp_studio_core::proxy::parse_http_url(&candidate) {
+            Ok(parsed) if norm_path.is_empty() && query_part.is_empty() => format_origin(&parsed),
+            Ok(parsed) => canonicalize_parsed_url(&parsed),
+            Err(_) => candidate,
+        };
     }
     let origin = format_origin(base);
     if loc.starts_with('/') {
@@ -384,6 +407,29 @@ mod tests {
             resolve_redirect_url(&base, "//cdn.example.test"),
             "https://cdn.example.test"
         );
+        assert_eq!(
+            resolve_redirect_url(&base, "HTTPS://OTHER.TEST:443/next?a=1#frag"),
+            "https://other.test/next?a=1"
+        );
+        assert_eq!(
+            resolve_redirect_url(&base, "HTTP://OTHER.TEST:80?a=1#frag"),
+            "http://other.test/?a=1"
+        );
+        assert_eq!(
+            resolve_redirect_url(&base, "https://OTHER.TEST:8443/next#frag"),
+            "https://other.test:8443/next"
+        );
+        assert_eq!(
+            resolve_redirect_url(&base, "//CDN.EXAMPLE.TEST:443/assets/../js/app.js?v=1#frag"),
+            "https://cdn.example.test/js/app.js?v=1"
+        );
+        // Invalid authority/credentials remain intact so URL validation fails closed.
+        let cred_err = validate_public_url(&resolve_redirect_url(
+            &base,
+            "https://user:pass@other.test/secret",
+        ))
+        .expect_err("embedded credentials must still fail closed");
+        assert_eq!(cred_err.code(), "unsafe_url");
         for empty_target in ["///bad/path", "//", "//?q=1"] {
             let resolved = resolve_redirect_url(&base, empty_target);
             assert_eq!(
