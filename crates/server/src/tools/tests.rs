@@ -13666,3 +13666,74 @@ async fn t_perf_2_3_quota_counters_sync_and_atomic_queue_error_semantics() {
 
     mcp_studio_core::remove_temp_dir(&proj);
 }
+
+#[test]
+fn t_perf_3_1_reclaim_for_pressure_shrinks_writer_and_read_pool_without_blocking_writer() {
+    use mcp_studio_core::resources::{HostMetricsSnapshot, PressureLevel, ResourceGovernor};
+    use mcp_studio_storage::read_pool::{DEFAULT_READ_POOL_SIZE, DbReadPool};
+
+    let dir = std::env::temp_dir().join(format!(
+        "mcp-studio-t-perf-3-1-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("t.db");
+    let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
+    mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("backups"), 1_796_342_400_000)
+        .unwrap();
+    mcp_studio_storage::db::seed_dev_workspace(db.conn()).unwrap();
+
+    let read_pool = Arc::new(DbReadPool::open(&db_path, DEFAULT_READ_POOL_SIZE, 4_096).unwrap());
+    let gov = Arc::new(ResourceGovernor::default());
+    gov.update_host_metrics(
+        HostMetricsSnapshot {
+            mem_total_bytes: 1_000_000_000,
+            mem_available_bytes: 100_000_000,
+            self_rss_bytes: 900_000_000,
+            cgroup_limit_bytes: None,
+            psi_mem_some10: Some(0.0),
+            psi_mem_full10: Some(0.0),
+            psi_cpu_some10: Some(0.0),
+            cpu_cores: 4,
+        },
+        1_796_342_399_000,
+    );
+    assert_eq!(gov.level(), PressureLevel::Critical);
+
+    let rt = ToolRuntime::new_with_governor(
+        db,
+        60_000,
+        super::DEV_PEPPER.to_vec(),
+        mcp_studio_storage::secrets::MasterKey::ephemeral([0x5Au8; 32], 1),
+        Vec::new(),
+        gov,
+        Some(Arc::clone(&read_pool)),
+    );
+
+    // `with_reader` succeeds while the writer mutex is held.
+    {
+        let _writer_guard = mcp_studio_core::lock(&rt.db);
+        let one = rt.with_reader(|r| r.query_int("SELECT 1;").unwrap());
+        assert_eq!(one, Some(1));
+    }
+
+    // `reclaim_for_pressure` at Critical shrinks both writer (8->2 MiB) and 2 readers (4->2 MiB).
+    let freed = rt.reclaim_for_pressure(0, 1_796_342_400_000);
+    assert!(freed >= (6 + 4) * 1024 * 1024, "freed={freed}");
+    {
+        let w = mcp_studio_core::lock(&rt.db);
+        assert_eq!(
+            w.query_int("PRAGMA cache_size;").unwrap().unwrap(),
+            -mcp_studio_core::resources::MIN_SQLITE_CACHE_KB
+        );
+    }
+    let (shrunk, freed_after) = read_pool.shrink_memory(0);
+    assert_eq!(shrunk, DEFAULT_READ_POOL_SIZE);
+    assert_eq!(freed_after, 4 * 1024 * 1024);
+
+    mcp_studio_core::remove_temp_dir(&dir);
+}

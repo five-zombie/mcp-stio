@@ -44,6 +44,36 @@ pub(super) fn db_error_rpc_response(req_id: Option<&serde_json::Value>, message:
         .into_response()
 }
 
+/// Async read-pool-backed variant of [`is_active_persisted_session`] (`T-PERF.3.2`).
+pub(super) async fn is_active_persisted_session_async(
+    state: &SharedState,
+    workspace_id: &str,
+    session_id: &str,
+    now: i64,
+) -> Result<bool, String> {
+    let st_bg = state.clone();
+    let ws_bg = workspace_id.to_string();
+    let sid_bg = session_id.to_string();
+    let res = tokio::task::spawn_blocking(move || {
+        st_bg.runtime.with_reader(|db| {
+            mcp_studio_storage::mcp_sessions::get_session(db.conn(), &ws_bg, &sid_bg)
+        })
+    })
+    .await
+    .map_err(|e| {
+        record_http_db_error(
+            state,
+            "persisted session lookup task failed",
+            workspace_id,
+            e.to_string(),
+        )
+    })?;
+    res.map(|opt| opt.is_some_and(|rec| rec.expires_at > now))
+        .map_err(|e| {
+            record_http_db_error(state, "failed to load persisted session", workspace_id, e)
+        })
+}
+
 pub(super) fn is_active_persisted_session(
     state: &AppState,
     workspace_id: &str,

@@ -51,9 +51,11 @@ impl ToolRuntime {
             master_key,
             trusted_dir_projects,
             Arc::new(mcp_studio_core::resources::ResourceGovernor::default()),
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new_with_governor(
         db: mcp_studio_storage::db::Db,
         timeout_ms: i64,
@@ -61,9 +63,11 @@ impl ToolRuntime {
         master_key: mcp_studio_storage::secrets::MasterKey,
         trusted_dir_projects: Vec<PathBuf>,
         governor: Arc<mcp_studio_core::resources::ResourceGovernor>,
+        read_pool: Option<Arc<mcp_studio_storage::read_pool::DbReadPool>>,
     ) -> Arc<ToolRuntime> {
         let rt = Arc::new(ToolRuntime {
             db: Mutex::new(db),
+            read_pool,
             metrics: Metrics::default(),
             ws_metrics: Mutex::new(HashMap::new()),
             tool_policies: Mutex::new(HashMap::new()),
@@ -231,16 +235,33 @@ impl ToolRuntime {
         // Stage 3: SQLite page cache shrink (cooldown-gated, preserves >= 2 MiB working floor).
         if allow_heavy && (ve_level >= PressureLevel::Contention || requested_bytes > 0) {
             let target_kb = ve_level.sqlite_target_cache_kb();
-            let conn = mcp_studio_core::lock(&self.db);
-            if let Ok(applied_kb) = conn.shrink_memory(target_kb) {
-                let reduced_kb = mcp_studio_storage::db::DEFAULT_SQLITE_CACHE_KB
-                    .saturating_sub(applied_kb)
-                    .max(0) as u64;
-                freed_bytes = freed_bytes.saturating_add(reduced_kb.saturating_mul(1024));
+            {
+                let conn = mcp_studio_core::lock(&self.db);
+                if let Ok(applied_kb) = conn.shrink_memory(target_kb) {
+                    let reduced_kb = mcp_studio_storage::db::DEFAULT_SQLITE_CACHE_KB
+                        .saturating_sub(applied_kb)
+                        .max(0) as u64;
+                    freed_bytes = freed_bytes.saturating_add(reduced_kb.saturating_mul(1024));
+                }
+            }
+            if let Some(pool) = &self.read_pool {
+                let (_shrunk, pool_freed) = pool.shrink_memory(target_kb);
+                freed_bytes = freed_bytes.saturating_add(pool_freed);
             }
         }
 
         freed_bytes
+    }
+
+    /// Execute a read-only query against `read_pool` when configured, otherwise falling back
+    /// to the single writer connection (test fixtures without a separate pool; `T-PERF.3.1`).
+    pub fn with_reader<T>(&self, f: impl FnOnce(&mcp_studio_storage::db::Db) -> T) -> T {
+        if let Some(pool) = &self.read_pool {
+            pool.with_conn(f)
+        } else {
+            let db = crate::timing::lock_db_timed(&self.db);
+            f(&db)
+        }
     }
 
     /// Reserve `bytes` against [`ResourceGovernor`] via `try_claim -> reclaim_for_pressure -> bounded retry (<= 3x)`.

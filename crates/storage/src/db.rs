@@ -466,6 +466,24 @@ impl Db {
         Ok(Db { conn })
     }
 
+    /// Open a strictly read-only WAL connection with `PRAGMA query_only=ON;` (`T-PERF.3.1`).
+    /// Does not run `PRAGMA journal_mode=WAL` so SQLite never acquires a header write lock.
+    pub fn open_read_only(path: &Path, cache_kb: i64) -> Result<Db, DbError> {
+        let floor_kb = mcp_studio_core::resources::MIN_SQLITE_CACHE_KB;
+        let effective_kb = cache_kb.clamp(floor_kb, DEFAULT_SQLITE_CACHE_KB);
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|_| DbError::OpenFailed)?;
+        let pragmas = format!(
+            "PRAGMA query_only=ON;
+             PRAGMA foreign_keys=ON;
+             PRAGMA busy_timeout=5000;
+             PRAGMA cache_size=-{effective_kb};"
+        );
+        conn.execute_batch(&pragmas)
+            .map_err(|e| DbError::Sql(e.to_string()))?;
+        Ok(Db { conn })
+    }
+
     pub fn conn(&self) -> &Connection {
         &self.conn
     }

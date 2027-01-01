@@ -350,6 +350,25 @@ async fn run(cfg: config::Config, env: EnvLookup) {
             }
         };
 
+    // Read-only WAL pool for parallel reads (T-PERF.3.1); fail closed if any reader fails to open.
+    let read_pool = match mcp_studio_storage::read_pool::DbReadPool::open(
+        &db_path,
+        mcp_studio_storage::read_pool::DEFAULT_READ_POOL_SIZE,
+        mcp_studio_storage::read_pool::DEFAULT_READER_CACHE_KB,
+    ) {
+        Ok(pool) => Some(Arc::new(pool)),
+        Err(e) => {
+            logger.error(
+                "failed to open SQLite read pool",
+                &[
+                    field("code", &e.to_string()),
+                    field("path", &db_path.to_string_lossy()),
+                ],
+            );
+            std::process::exit(2);
+        }
+    };
+
     // tool runtime + queue (T-1.1..T-1.4, F3b isolation, F3d master_key, F29 governor)
     let runtime = tools::ToolRuntime::new_with_governor(
         database,
@@ -358,6 +377,7 @@ async fn run(cfg: config::Config, env: EnvLookup) {
         master_key,
         cfg.trusted_dir_projects.clone(),
         governor,
+        read_pool,
     );
     runtime.start_queue();
     match runtime.recover_durable_queue_on_boot(cfg.replay_policy) {
@@ -458,15 +478,30 @@ async fn run(cfg: config::Config, env: EnvLookup) {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis() as i64)
                     .unwrap_or(0);
-                match st_janitor.runtime.run_janitor_tick_full(now) {
-                    Ok((_, _, escalated, due_disputes)) => {
-                        for (ws_id, tid, creator_sid) in escalated {
-                            let event_id = mcp_studio_server::disputes_api::governance_event_id_for(
-                                &st_janitor,
-                                &ws_id,
-                                "ticket.emergency",
-                                Some(&tid),
-                            );
+                let st_bg = st_janitor.clone();
+                let tick_res = tokio::task::spawn_blocking(move || {
+                    let (_, _, escalated, due_disputes) =
+                        st_bg.runtime.run_janitor_tick_full(now)?;
+                    let escalated_with_ids: Vec<(String, String, Option<String>, Option<String>)> =
+                        escalated
+                            .into_iter()
+                            .map(|(ws_id, tid, creator_sid)| {
+                                let event_id =
+                                    mcp_studio_server::disputes_api::governance_event_id_for(
+                                        &st_bg,
+                                        &ws_id,
+                                        "ticket.emergency",
+                                        Some(&tid),
+                                    );
+                                (ws_id, tid, creator_sid, event_id)
+                            })
+                            .collect();
+                    Ok::<_, String>((escalated_with_ids, due_disputes))
+                })
+                .await;
+                match tick_res {
+                    Ok(Ok((escalated, due_disputes))) => {
+                        for (ws_id, tid, creator_sid, event_id) in escalated {
                             let mut ev_val = serde_json::json!({
                                 "workspace_id": ws_id,
                                 "ticket_id": tid,
@@ -502,8 +537,14 @@ async fn run(cfg: config::Config, env: EnvLookup) {
                             );
                         }
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         log_janitor.warn("background janitor tick failed", &[field("error", &e)]);
+                    }
+                    Err(e) => {
+                        log_janitor.warn(
+                            "background janitor task join failed",
+                            &[field("error", &e.to_string())],
+                        );
                     }
                 }
             }

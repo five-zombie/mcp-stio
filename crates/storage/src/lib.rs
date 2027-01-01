@@ -24,6 +24,7 @@ pub mod probes;
 pub mod profile;
 pub mod proxy_hub;
 pub mod queue;
+pub mod read_pool;
 pub mod replication;
 pub mod reputation;
 pub mod secrets;

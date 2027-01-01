@@ -424,6 +424,39 @@ pub fn lookup_session(
     Ok(Some(SessionAuth { user_id, csrf_hash }))
 }
 
+/// Read-only dashboard session lookup (`T-PERF.3.2`).
+///
+/// Returns `Ok(Some((auth, last_seen, expired)))` without performing `DELETE` or `UPDATE`
+/// so callers can run it on a `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only=ON` connection.
+pub fn lookup_session_readonly(
+    conn: &Connection,
+    token_hash: &[u8],
+    now: i64,
+    idle_ms: i64,
+    absolute_ms: i64,
+) -> Result<Option<(SessionAuth, i64, bool)>, AccountError> {
+    let found: Option<(i64, Vec<u8>, i64, i64)> = conn
+        .query_row(
+            "SELECT user_id, csrf_hash, created_at, last_seen FROM sessions WHERE id_hash = ?1",
+            params![token_hash],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(sql)?;
+
+    let Some((user_id, csrf_hash, created_at, last_seen)) = found else {
+        return Ok(None);
+    };
+
+    let absolute_exp = created_at.saturating_add(absolute_ms);
+    let expired = now >= absolute_exp || now.saturating_sub(last_seen) > idle_ms;
+    Ok(Some((
+        SessionAuth { user_id, csrf_hash },
+        last_seen,
+        expired,
+    )))
+}
+
 /// Replace the session CSRF hash (rotation) — used by `/auth/me` and login.
 pub fn rotate_csrf(
     conn: &Connection,

@@ -205,6 +205,103 @@ impl ProxyManager {
     }
 
     /// List of namespaced `<upstream>.<tool>` tools discovered in the workspace.
+    /// Async read-pool-backed variant of [`Self::aggregated_tools_json`] (`T-PERF.3.2`).
+    pub async fn aggregated_tools_json_async(
+        &self,
+        state: &SharedState,
+        workspace_id: &str,
+        scopes: &[String],
+    ) -> Vec<Value> {
+        let st_bg = state.clone();
+        let ws_bg = workspace_id.to_string();
+        let conns = tokio::task::spawn_blocking(move || {
+            st_bg
+                .runtime
+                .with_reader(|db| upstreams::list_by_workspace(db.conn(), &ws_bg))
+        })
+        .await;
+        let conns = match conns {
+            Ok(Ok(list)) => list,
+            Ok(Err(e)) => {
+                state
+                    .runtime
+                    .metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                state.control.logger.warn(
+                    "failed to list proxy upstreams for aggregated tools",
+                    &[
+                        field("workspace_id", workspace_id),
+                        field("error", &e.to_string()),
+                    ],
+                );
+                return Vec::new();
+            }
+            Err(e) => {
+                state
+                    .runtime
+                    .metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                state.control.logger.warn(
+                    "proxy upstream listing task failed",
+                    &[
+                        field("workspace_id", workspace_id),
+                        field("error", &e.to_string()),
+                    ],
+                );
+                return Vec::new();
+            }
+        };
+        let slots = mcp_studio_core::lock(&self.slots);
+        let mut out = Vec::new();
+        for c in conns.into_iter().filter(|c| c.enabled) {
+            let Some(slot) = slots.get(&c.id) else {
+                continue;
+            };
+            for t in &slot.tools {
+                let full_name = namespace_tool(&c.name, &t.name);
+                let needed_scope = if t.read_only {
+                    "tools:read"
+                } else {
+                    "proxy:write"
+                };
+                if !state.runtime.is_tool_allowed(workspace_id, &full_name) {
+                    continue;
+                }
+                if !mcp_studio_storage::auth::has_scope(scopes, needed_scope) {
+                    continue;
+                }
+                let mut schema = if t.input_schema.is_object() {
+                    t.input_schema.clone()
+                } else {
+                    json!({ "type": "object" })
+                };
+                if let Some(obj) = schema.as_object_mut() {
+                    let props = obj.entry("properties").or_insert_with(|| json!({}));
+                    if let Some(p_obj) = props.as_object_mut() {
+                        p_obj.insert(
+                            "session_id".to_string(),
+                            crate::tools::session_id_property_schema(),
+                        );
+                    }
+                    let req = obj.entry("required").or_insert_with(|| json!([]));
+                    if let Some(r_arr) = req.as_array_mut()
+                        && !r_arr.iter().any(|v| v.as_str() == Some("session_id"))
+                    {
+                        r_arr.push(Value::String("session_id".into()));
+                    }
+                }
+                out.push(json!({
+                    "name": full_name,
+                    "description": t.description,
+                    "inputSchema": schema,
+                }));
+            }
+        }
+        out
+    }
+
     pub fn aggregated_tools_json(
         &self,
         state: &SharedState,

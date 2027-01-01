@@ -1561,10 +1561,13 @@ async fn healthz(State(state): State<SharedState>) -> Response {
 }
 
 async fn readyz(State(state): State<SharedState>) -> Response {
-    let ok = {
-        let conn = mcp_studio_core::lock(&state.runtime.db);
-        conn.query_int("SELECT 1").is_ok()
-    };
+    let st = state.clone();
+    let ok = tokio::task::spawn_blocking(move || {
+        st.runtime
+            .with_reader(|db| db.query_int("SELECT 1").is_ok())
+    })
+    .await
+    .unwrap_or(false);
     if ok {
         (StatusCode::OK, Json(json!({"status": "ready"}))).into_response()
     } else {
@@ -1645,6 +1648,99 @@ pub(crate) fn session_from(
         accounts::lookup_session(conn.conn(), &th, now, SESSION_IDLE_MS, SESSION_ABSOLUTE_MS)
             .map_err(|e| map_err(state, &e))?;
     auth.map(|a| (th, a)).ok_or_else(unauthorized)
+}
+
+/// Minimum interval between dashboard session `last_seen` writes (`T-PERF.3.2`).
+#[allow(dead_code)]
+pub(crate) const DASHBOARD_SESSION_TOUCH_THROTTLE_MS: i64 = 30_000;
+
+/// Async read-pool-backed variant of [`session_from`] (`T-PERF.3.2`).
+///
+/// Uses `accounts::lookup_session_readonly` on `read_pool` inside `spawn_blocking`, only
+/// acquiring the writer mutex when deleting an expired session or throttling a `last_seen` refresh.
+#[allow(dead_code)]
+pub(crate) async fn session_from_async(
+    state: &SharedState,
+    headers: &HeaderMap,
+    now: i64,
+) -> Result<(Vec<u8>, accounts::SessionAuth), ApiError> {
+    let Some(token) = cookie(headers, SESSION_COOKIE) else {
+        let st = state.clone();
+        let pending = tokio::task::spawn_blocking(move || {
+            st.runtime
+                .with_reader(|db| matches!(accounts::count_users(db.conn()), Ok(0)))
+        })
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "task failed",
+            )
+        })?;
+        if pending {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "setup_required",
+                "account setup not finished",
+            ));
+        }
+        return Err(unauthorized());
+    };
+    let th = accounts::token_hash(&token);
+    let st = state.clone();
+    let th_lookup = th.clone();
+    let looked_up = tokio::task::spawn_blocking(move || {
+        st.runtime.with_reader(|db| {
+            accounts::lookup_session_readonly(
+                db.conn(),
+                &th_lookup,
+                now,
+                SESSION_IDLE_MS,
+                SESSION_ABSOLUTE_MS,
+            )
+        })
+    })
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "task failed",
+        )
+    })?
+    .map_err(|e| map_err(state, &e))?;
+
+    let Some((auth, last_seen, expired)) = looked_up else {
+        return Err(unauthorized());
+    };
+    if expired {
+        let st_del = state.clone();
+        let th_del = th.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let conn = mcp_studio_core::lock(&st_del.runtime.db);
+            let _ = conn.conn().execute(
+                "DELETE FROM sessions WHERE id_hash = ?1",
+                rusqlite::params![th_del],
+            );
+        })
+        .await;
+        return Err(unauthorized());
+    }
+    if now.saturating_sub(last_seen) >= DASHBOARD_SESSION_TOUCH_THROTTLE_MS {
+        let st_upd = state.clone();
+        let th_upd = th.clone();
+        let new_exp = now.saturating_add(SESSION_IDLE_MS);
+        let _ = tokio::task::spawn_blocking(move || {
+            let conn = mcp_studio_core::lock(&st_upd.runtime.db);
+            let _ = conn.conn().execute(
+                "UPDATE sessions SET last_seen = ?1, expires_at = ?2 WHERE id_hash = ?3",
+                rusqlite::params![now, new_exp, th_upd],
+            );
+        })
+        .await;
+    }
+    Ok((th, auth))
 }
 
 fn setup_pending(state: &AppState) -> bool {

@@ -111,6 +111,8 @@ pub use workspace_meta_cache::WorkspaceMetaError;
 /// Tool execution context (shared with queue workers).
 pub struct ToolRuntime {
     pub db: Mutex<mcp_studio_storage::db::Db>,
+    /// Optional read-only SQLite WAL connection pool for parallel read paths (`T-PERF.3.1`).
+    pub read_pool: Option<Arc<mcp_studio_storage::read_pool::DbReadPool>>,
     pub metrics: Metrics,
     /// Per-workspace metrics so that workspaces A and B stay isolated (T-3.9).
     pub ws_metrics: Mutex<HashMap<String, WorkspaceMetrics>>,

@@ -290,7 +290,14 @@ pub(super) async fn mcp_post_for(
                 }
             } else {
                 if let BodySessionId::Uuid(ref uuid) = body_session {
-                    match is_active_persisted_session(&state, &principal.workspace_id, uuid, now) {
+                    match is_active_persisted_session_async(
+                        &state,
+                        &principal.workspace_id,
+                        uuid,
+                        now,
+                    )
+                    .await
+                    {
                         Ok(true) => {}
                         Ok(false) => {
                             return apply_response_headers(
@@ -429,7 +436,14 @@ pub(super) async fn mcp_post_for(
             match body_session {
                 BodySessionId::Invalid(_) => {}
                 BodySessionId::Uuid(ref uuid) => {
-                    match is_active_persisted_session(&state, &principal.workspace_id, uuid, now) {
+                    match is_active_persisted_session_async(
+                        &state,
+                        &principal.workspace_id,
+                        uuid,
+                        now,
+                    )
+                    .await
+                    {
                         Ok(true) => {}
                         Ok(false) => {
                             return apply_response_headers(
@@ -508,11 +522,11 @@ pub(super) async fn mcp_post_for(
                     );
                 }
             };
-            let upstream_tools = state.control.proxy.aggregated_tools_json(
-                &state,
-                &principal.workspace_id,
-                &principal.scopes,
-            );
+            let upstream_tools = state
+                .control
+                .proxy
+                .aggregated_tools_json_async(&state, &principal.workspace_id, &principal.scopes)
+                .await;
             let list_val = if tool_list_mode == "flat" {
                 let mut v = tools::tools_list_json_filtered(
                     &state.runtime,

@@ -113,8 +113,10 @@ pub fn governance_event_id_for(
     event_name: &str,
     target_id: Option<&str>,
 ) -> Option<String> {
-    let conn = mcp_studio_core::lock(&state.runtime.db);
-    match disp_repo::latest_governance_event_id(conn.conn(), workspace_id, event_name, target_id) {
+    let res = state.runtime.with_reader(|db| {
+        disp_repo::latest_governance_event_id(db.conn(), workspace_id, event_name, target_id)
+    });
+    match res {
         Ok(id) => id,
         Err(e) => {
             state.control.logger.warn(

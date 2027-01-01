@@ -446,21 +446,26 @@ async fn workspace_health_for(
     headers: HeaderMap,
 ) -> Response {
     let is_public = auth::is_public_request(&headers);
-    let lookup: Result<_, (&'static str, String)> = {
-        let db = mcp_studio_core::lock(&state.runtime.db);
-        mcp_studio_storage::workspaces::get(db.conn(), &workspace_id)
-            .map_err(|err| ("failed to load workspace for health check", err.to_string()))
-            .and_then(|ws| {
-                mcp_studio_storage::workspaces::get_runtime(db.conn(), &workspace_id)
-                    .map(|rt| (ws, rt))
-                    .map_err(|err| {
-                        (
-                            "failed to load workspace runtime for health check",
-                            err.to_string(),
-                        )
-                    })
-            })
-    };
+    let st_bg = state.clone();
+    let ws_bg = workspace_id.clone();
+    let lookup: Result<_, (&'static str, String)> = tokio::task::spawn_blocking(move || {
+        st_bg.runtime.with_reader(|db| {
+            mcp_studio_storage::workspaces::get(db.conn(), &ws_bg)
+                .map_err(|err| ("failed to load workspace for health check", err.to_string()))
+                .and_then(|ws| {
+                    mcp_studio_storage::workspaces::get_runtime(db.conn(), &ws_bg)
+                        .map(|rt| (ws, rt))
+                        .map_err(|err| {
+                            (
+                                "failed to load workspace runtime for health check",
+                                err.to_string(),
+                            )
+                        })
+                })
+        })
+    })
+    .await
+    .unwrap_or_else(|e| Err(("workspace health lookup task failed", e.to_string())));
     let (ws, rt) = match lookup {
         Ok(pair) => pair,
         Err((msg, err)) => {
