@@ -71,6 +71,9 @@ impl ToolRuntime {
             quotas: Mutex::new(mcp_studio_core::policy::QuotaTracker::default()),
             session_guard: Mutex::new(mcp_studio_core::policy::SessionGuardTracker::default()),
             session_touch_cache: Mutex::new(super::sessions::SessionTouchCache::default()),
+            workspace_meta_cache: Mutex::new(
+                super::workspace_meta_cache::WorkspaceMetaCache::default(),
+            ),
             trusted_dir_projects,
             max_contract_mutations: 2,
             lease_ms: 30 * 60 * 1000,
@@ -178,6 +181,11 @@ impl ToolRuntime {
             cache.reclaim(cache_level, now, allow_heavy)
         };
         freed_bytes = freed_bytes.saturating_add((touch_evicted as u64).saturating_mul(256));
+        let meta_evicted = {
+            let mut cache = mcp_studio_core::lock(&self.workspace_meta_cache);
+            cache.reclaim(cache_level, allow_heavy)
+        };
+        freed_bytes = freed_bytes.saturating_add((meta_evicted as u64).saturating_mul(2_048));
         let srp_freed = {
             let mut cache = mcp_studio_core::lock(&self.srp_cache);
             cache.reclaim(cache_level, allow_heavy)
@@ -391,17 +399,16 @@ impl ToolRuntime {
         now_ms: i64,
     ) -> Result<(), QuotaCheckError> {
         let bucket = mcp_studio_core::policy::utc_bucket_day(now_ms);
-        let (cfg, daily_tokens, index_symbols) = {
+        let cfg = self.cached_quotas(workspace_id).map_err(|e| {
+            self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+            QuotaCheckError::Db(ToolFailure::new(
+                "db_error",
+                format!("failed to load workspace quotas: {e}"),
+            ))
+        })?;
+        let (daily_tokens, index_symbols) = if cfg.max_daily_tokens > 0 || cfg.max_index_symbols > 0
+        {
             let db = crate::timing::lock_db_timed(&self.db);
-            let cfg = mcp_studio_storage::workspaces::get_quotas(db.conn(), workspace_id).map_err(
-                |e| {
-                    self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
-                    QuotaCheckError::Db(ToolFailure::new(
-                        "db_error",
-                        format!("failed to load workspace quotas: {e}"),
-                    ))
-                },
-            )?;
             let daily = if cfg.max_daily_tokens > 0 {
                 mcp_studio_storage::workspaces::daily_tokens_used(db.conn(), workspace_id, &bucket)
                     .map_err(|e| {
@@ -426,7 +433,9 @@ impl ToolRuntime {
             } else {
                 0
             };
-            (cfg, daily, syms)
+            (daily, syms)
+        } else {
+            (0, 0)
         };
         let buffer_bytes = if cfg.max_buffer_bytes > 0 {
             let ve = mcp_studio_core::lock(&self.virtual_editor);

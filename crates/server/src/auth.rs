@@ -214,24 +214,57 @@ pub(crate) fn validate_asymmetric_jwt_alg(
     Ok(alg)
 }
 
+/// Return true when an enabled OAuth auth method matches the request context (`T-PERF.2.2`).
+pub(crate) fn workspace_oauth_active(
+    methods: &[repo::AuthMethodConfig],
+    is_public: Option<bool>,
+) -> bool {
+    methods.iter().any(|m| {
+        m.enabled
+            && m.method == "oauth"
+            && match is_public {
+                Some(pub_ctx) => m.matches_context(pub_ctx),
+                None => true,
+            }
+    })
+}
+
+/// Fail-closed `WWW-Authenticate` challenge builder (RFC 9728 when OAuth is active).
+pub fn try_challenge_for_context(
+    rt: &ToolRuntime,
+    workspace_id: &str,
+    resource_base: &str,
+    is_public: Option<bool>,
+) -> Result<String, String> {
+    let methods = rt.cached_auth_methods(workspace_id).inspect_err(|_| {
+        rt.metrics
+            .persist_errors
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    })?;
+    if workspace_oauth_active(&methods, is_public) {
+        Ok(format!(
+            "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\"",
+            resource_base.trim_end_matches('/')
+        ))
+    } else {
+        Ok("Bearer realm=\"mcp-studio\"".to_string())
+    }
+}
+
 /// `WWW-Authenticate` challenge for bearer/oauth clients (RFC 9728 when OAuth is active).
+/// Returns `None` on database failure rather than silently downgrading to non-OAuth realm.
 pub fn challenge_for_context(
     rt: &ToolRuntime,
     workspace_id: &str,
     resource_base: &str,
     is_public: Option<bool>,
 ) -> Option<String> {
-    let oauth_active = {
-        let conn = crate::timing::lock_db_timed(&rt.db);
-        repo::workspace_has_oauth_enabled(conn.conn(), workspace_id, is_public).unwrap_or(false)
-    };
-    if oauth_active {
-        Some(format!(
-            "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\"",
-            resource_base.trim_end_matches('/')
-        ))
-    } else {
-        Some("Bearer realm=\"mcp-studio\"".to_string())
+    match try_challenge_for_context(rt, workspace_id, resource_base, is_public) {
+        Ok(ch) => Some(ch),
+        Err(err) => {
+            eprintln!("warn: failed to build auth challenge (workspace_id={workspace_id}): {err}");
+            None
+        }
     }
 }
 
@@ -272,29 +305,23 @@ pub async fn authenticate(
     resource_base: &str,
 ) -> AuthResult {
     let is_public = is_public_request(headers);
-    let methods = {
-        let conn = crate::timing::lock_db_timed(&rt.db);
-        match repo::workspace_auth_mode(conn.conn(), workspace_id) {
-            Ok(Some(_)) => match repo::list_auth_methods(conn.conn(), workspace_id) {
-                Ok(m) => m,
-                Err(e) => {
-                    return AuthResult::Denied(AuthDenied::new(
-                        500,
-                        "internal_error",
-                        e.to_string(),
-                    ));
-                }
-            },
-            Ok(None) => {
-                return AuthResult::Denied(AuthDenied::new(
-                    500,
-                    "internal_error",
-                    "workspace not found",
-                ));
-            }
-            Err(e) => {
-                return AuthResult::Denied(AuthDenied::new(500, "internal_error", e.to_string()));
-            }
+    match rt.cached_workspace(workspace_id) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return AuthResult::Denied(AuthDenied::new(
+                500,
+                "internal_error",
+                "workspace not found",
+            ));
+        }
+        Err(e) => {
+            return AuthResult::Denied(AuthDenied::new(500, "internal_error", e));
+        }
+    }
+    let methods = match rt.cached_auth_methods(workspace_id) {
+        Ok(m) => m,
+        Err(e) => {
+            return AuthResult::Denied(AuthDenied::new(500, "internal_error", e));
         }
     };
 
@@ -418,9 +445,23 @@ fn need_auth_ctx(
     is_public: Option<bool>,
     message: impl Into<String>,
 ) -> AuthDenied {
-    let mut d = AuthDenied::new(401, "unauthorized", message);
-    d.challenge = challenge_for_context(rt, workspace_id, resource_base, is_public);
-    d
+    match try_challenge_for_context(rt, workspace_id, resource_base, is_public) {
+        Ok(challenge) => {
+            let mut d = AuthDenied::new(401, "unauthorized", message);
+            d.challenge = Some(challenge);
+            d
+        }
+        Err(err) => {
+            eprintln!(
+                "warn: failed to determine auth challenge (workspace_id={workspace_id}): {err}"
+            );
+            AuthDenied::new(
+                500,
+                "db_error",
+                format!("failed to load workspace auth methods: {err}"),
+            )
+        }
+    }
 }
 
 /// Check the principal scope; missing → 403 (`forbidden`), not 500.
@@ -574,13 +615,19 @@ pub fn protected_resource_metadata(
     workspace_id: &str,
     resource_base: &str,
 ) -> Option<Value> {
-    let oauth_on = repo::workspace_has_oauth_enabled(
-        crate::timing::lock_db_timed(&rt.db).conn(),
-        workspace_id,
-        None,
-    )
-    .ok()?;
-    if !oauth_on {
+    let methods = match rt.cached_auth_methods(workspace_id) {
+        Ok(m) => m,
+        Err(err) => {
+            rt.metrics
+                .persist_errors
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            eprintln!(
+                "warn: failed to load workspace auth methods for protected resource metadata (workspace_id={workspace_id}): {err}"
+            );
+            return None;
+        }
+    };
+    if !workspace_oauth_active(&methods, None) {
         return None;
     }
     let (cfg, _) = crate::oauth_provider::resolved_config(rt, workspace_id, resource_base).ok()?;
@@ -881,19 +928,23 @@ pub async fn verify_cf_access_header_with_state(
     now: i64,
 ) -> Result<(), AuthDenied> {
     let cf_cfg = {
-        let db = crate::timing::lock_db_timed(&state.runtime.db);
-        let Ok(Some(tcfg)) = mcp_studio_storage::tunnels::get_config(db.conn(), workspace_id)
-        else {
+        let Ok(tcfg_opt) = state.runtime.cached_tunnel_config(workspace_id) else {
             return Ok(());
         };
-        match (tcfg.cf_access_team_domain, tcfg.cf_access_aud) {
+        let Some(tcfg) = tcfg_opt.as_ref() else {
+            return Ok(());
+        };
+        match (
+            tcfg.cf_access_team_domain.as_deref(),
+            tcfg.cf_access_aud.as_deref(),
+        ) {
             (Some(team_domain), Some(aud))
                 if !team_domain.trim().is_empty() && !aud.trim().is_empty() =>
             {
                 CfAccessConfig {
-                    team_domain,
-                    aud,
-                    jwks_url: tcfg.cf_access_jwks_url,
+                    team_domain: team_domain.to_string(),
+                    aud: aud.to_string(),
+                    jwks_url: tcfg.cf_access_jwks_url.clone(),
                 }
             }
             _ => return Ok(()),
@@ -1552,6 +1603,7 @@ LW+sxsD83UbTkMOaquwR5Ec=
             )
             .unwrap();
         }
+        rt.invalidate_workspace_meta(ws);
         let mut h_local_open = HeaderMap::new();
         h_local_open.insert(axum::http::header::HOST, "127.0.0.1:9845".parse().unwrap());
         match authenticate(&rt, ws, &h_local_open, now, "https://mcp.example.com").await {
@@ -1651,5 +1703,66 @@ LW+sxsD83UbTkMOaquwR5Ec=
             3
         );
         assert!(cache.is_empty());
+    }
+
+    #[tokio::test]
+    async fn t_perf_2_2_challenge_for_context_fails_closed_on_db_error() {
+        use std::sync::atomic::Ordering;
+
+        let (dir, rt) = rt_with_auth_mode("bearer");
+        let ws = default_workspace();
+        let now = 1_700_000_000_000i64;
+
+        // Warm cache first, then simulate DB loss and invalidate synchronously.
+        assert_eq!(
+            try_challenge_for_context(&rt, ws, "https://mcp.example.com", Some(false)).unwrap(),
+            "Bearer realm=\"mcp-studio\""
+        );
+        {
+            let conn = mcp_studio_core::lock(&rt.db);
+            conn.conn()
+                .execute("DROP TABLE workspace_auth_methods", [])
+                .unwrap();
+        }
+        rt.invalidate_workspace_meta(ws);
+
+        assert!(
+            try_challenge_for_context(&rt, ws, "https://mcp.example.com", Some(false)).is_err()
+        );
+        assert_eq!(rt.metrics.persist_errors.load(Ordering::Relaxed), 1);
+
+        // Public wrapper must return None instead of silently downgrading to non-OAuth realm.
+        assert_eq!(
+            challenge_for_context(&rt, ws, "https://mcp.example.com", Some(true)),
+            None
+        );
+        assert_eq!(rt.metrics.persist_errors.load(Ordering::Relaxed), 2);
+
+        // `authenticate` surfaces 500 db_error when auth methods cannot be loaded.
+        let mut headers = HeaderMap::new();
+        headers.insert(axum::http::header::HOST, "127.0.0.1:9845".parse().unwrap());
+        match authenticate(&rt, ws, &headers, now, "https://mcp.example.com").await {
+            AuthResult::Denied(d) => {
+                assert_eq!(d.status, 500);
+                assert_eq!(d.code, "internal_error");
+                assert!(d.challenge.is_none());
+            }
+            AuthResult::Allowed(_) => panic!("auth must fail closed when auth methods table fails"),
+        }
+
+        // Verify `need_auth_ctx` itself returns 500 db_error with no downgraded challenge.
+        let denied = need_auth_ctx(
+            &rt,
+            ws,
+            "https://mcp.example.com",
+            Some(true),
+            "token missing",
+        );
+        assert_eq!(denied.status, 500);
+        assert_eq!(denied.code, "db_error");
+        assert!(denied.challenge.is_none());
+        assert_eq!(rt.metrics.persist_errors.load(Ordering::Relaxed), 3);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

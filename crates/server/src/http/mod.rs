@@ -713,38 +713,65 @@ fn evaluate_workspace_cors(
     is_preflight: bool,
 ) -> Result<mcp_studio_core::cors::CorsDecision, String> {
     let origin = headers.get("origin").and_then(|v| v.to_str().ok());
-    let loaded: Result<_, (&'static str, String)> = {
-        let db = crate::timing::lock_db_timed(&state.runtime.db);
-        let ws = mcp_studio_storage::workspaces::get(db.conn(), workspace_id)
-            .map_err(|err| ("failed to load workspace for CORS policy", err.to_string()));
-        ws.and_then(|ws| {
-            let (cfg, req_h) = match ws {
-                Some(w) => {
-                    let cfg: mcp_studio_core::cors::CorsConfig = serde_json::from_str(&w.cors_json)
-                        .map_err(|err| ("invalid workspace cors_json", err.to_string()))?;
-                    let req_h: Vec<String> = serde_json::from_str(&w.require_headers_json)
-                        .map_err(|err| {
-                            ("invalid workspace require_headers_json", err.to_string())
-                        })?;
-                    (cfg, req_h)
+    let cors_cfg_opt = match state.runtime.cached_cors_config(workspace_id) {
+        Ok(cfg) => cfg,
+        Err(crate::tools::WorkspaceMetaError::Db(err)) => {
+            return Err(record_http_db_error(
+                state,
+                "failed to load workspace for CORS policy",
+                workspace_id,
+                err,
+            ));
+        }
+        Err(crate::tools::WorkspaceMetaError::InvalidJson { field, detail }) => {
+            return Err(record_http_db_error(
+                state,
+                &format!("invalid workspace {field}"),
+                workspace_id,
+                detail,
+            ));
+        }
+    };
+    let (cors_cfg, req_headers) = match cors_cfg_opt {
+        Some(cfg) => {
+            let req_h = match state.runtime.cached_require_headers(workspace_id) {
+                Ok(Some(h)) => h,
+                Ok(None) => std::sync::Arc::new(Vec::new()),
+                Err(crate::tools::WorkspaceMetaError::Db(err)) => {
+                    return Err(record_http_db_error(
+                        state,
+                        "failed to load workspace for CORS policy",
+                        workspace_id,
+                        err,
+                    ));
                 }
-                None => (mcp_studio_core::cors::CorsConfig::default(), Vec::new()),
+                Err(crate::tools::WorkspaceMetaError::InvalidJson { field, detail }) => {
+                    return Err(record_http_db_error(
+                        state,
+                        &format!("invalid workspace {field}"),
+                        workspace_id,
+                        detail,
+                    ));
+                }
             };
-            let pub_urls =
-                mcp_studio_storage::tunnels::list_active_public_urls(db.conn(), workspace_id)
-                    .map_err(|err| {
-                        (
-                            "failed to load active tunnel URLs for CORS",
-                            err.to_string(),
-                        )
-                    })?;
-            Ok((cfg, req_h, pub_urls))
-        })
+            (cfg, req_h)
+        }
+        None => (
+            std::sync::Arc::new(mcp_studio_core::cors::CorsConfig::default()),
+            std::sync::Arc::new(Vec::new()),
+        ),
     };
-    let (cors_cfg, req_headers, public_urls) = match loaded {
-        Ok(tuple) => tuple,
-        Err((msg, err)) => return Err(record_http_db_error(state, msg, workspace_id, err)),
-    };
+    let public_urls = state
+        .runtime
+        .cached_public_urls(workspace_id)
+        .map_err(|err| {
+            record_http_db_error(
+                state,
+                "failed to load active tunnel URLs for CORS",
+                workspace_id,
+                err,
+            )
+        })?;
     Ok(mcp_studio_core::cors::evaluate_cors_with_public_urls(
         &cors_cfg,
         origin,

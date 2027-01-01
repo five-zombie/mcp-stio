@@ -382,6 +382,7 @@ pub async fn tunnel_put(
             now,
         );
     }
+    state.runtime.invalidate_workspace_meta(&ws.id);
 
     let has_host = cfg.provider != "none"
         && cfg
@@ -775,6 +776,7 @@ pub async fn domains_add(
         );
         dom
     };
+    state.runtime.invalidate_workspace_meta(&ws.id);
     Ok((StatusCode::CREATED, Json(json!({ "data": dom }))).into_response())
 }
 
@@ -806,6 +808,7 @@ pub async fn domains_promote_primary(
         );
         dom
     };
+    state.runtime.invalidate_workspace_meta(&ws.id);
     Ok(Json(json!({ "data": dom })).into_response())
 }
 
@@ -901,6 +904,7 @@ pub async fn domains_delete(
             "workspace domain not found",
         ));
     }
+    state.runtime.invalidate_workspace_meta(&ws.id);
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

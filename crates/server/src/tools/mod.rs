@@ -53,6 +53,7 @@ mod ticket_lifecycle;
 mod ticket_requests;
 mod web;
 mod workflow;
+pub(crate) mod workspace_meta_cache;
 
 pub type EscalatedEmergency = mcp_studio_storage::tickets::EscalatedEmergency;
 pub type ControlReclaimHook =
@@ -104,6 +105,7 @@ use ticket_check::ClaimPauseGuard;
 pub use dispatch::BootReplaySummary;
 pub(crate) use dispatch::ToolDispatchCtx;
 pub use metrics::{Metrics, SrpModelMetrics, ToolStat, WorkspaceMetrics};
+pub use workspace_meta_cache::WorkspaceMetaError;
 
 /// Tool execution context (shared with queue workers).
 pub struct ToolRuntime {
@@ -121,6 +123,8 @@ pub struct ToolRuntime {
     pub session_guard: Mutex<mcp_studio_core::policy::SessionGuardTracker>,
     /// Bounded throttle cache avoiding redundant `mcp_sessions` writes (`T-PERF.1.3`).
     pub session_touch_cache: Mutex<sessions::SessionTouchCache>,
+    /// Bounded LRU cache for read-mostly workspace config metadata (`T-PERF.2.2`).
+    pub workspace_meta_cache: Mutex<workspace_meta_cache::WorkspaceMetaCache>,
     /// Project directories allowed for mutation (T-3.8; deny by default).
     pub trusted_dir_projects: Vec<PathBuf>,
     pub max_contract_mutations: u32,

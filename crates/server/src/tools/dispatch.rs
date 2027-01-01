@@ -710,18 +710,16 @@ impl ToolRuntime {
         if requires_ticket_create_delegation(tool) {
             self.require_ticket_create_delegation(workspace_id, session_id, now)?;
         }
-        let ws_sym_mode = {
-            let conn = crate::timing::lock_db_timed(&self.db);
-            mcp_studio_storage::workspaces::get(conn.conn(), workspace_id)
-                .map_err(|e| {
-                    self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
-                    ToolFailure::new(
-                        "db_error",
-                        format!("failed to load workspace symbol_source: {e}"),
-                    )
-                })?
-                .map(|w| w.symbol_source)
-        };
+        let ws_sym_mode = self
+            .cached_workspace(workspace_id)
+            .map_err(|e| {
+                self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                ToolFailure::new(
+                    "db_error",
+                    format!("failed to load workspace symbol_source: {e}"),
+                )
+            })?
+            .map(|w| w.symbol_source.clone());
         if requires_lsp_exec_delegation(tool, ws_sym_mode.as_deref()) {
             self.require_lsp_exec_delegation(workspace_id, session_id, now)?;
         }

@@ -449,6 +449,9 @@ pub(super) async fn system_replication_apply(
         }
         rep
     };
+    if report.applied {
+        state.runtime.invalidate_all_workspace_meta();
+    }
 
     Ok(Json(json!({ "data": { "report": report } })).into_response())
 }

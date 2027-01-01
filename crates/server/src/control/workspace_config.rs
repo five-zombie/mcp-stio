@@ -175,6 +175,7 @@ pub(super) async fn ws_headers_put(
             now,
         );
     }
+    state.runtime.invalidate_workspace_meta(&id);
     let resp = parse_json_or(&resp_json, &json!({}));
     let req = parse_json_or(&req_json, &json!([]));
     Ok(Json(json!({
@@ -224,6 +225,7 @@ pub(super) async fn ws_cors_put(
             now,
         );
     }
+    state.runtime.invalidate_workspace_meta(&id);
     Ok(Json(json!({ "data": { "cors": body } })).into_response())
 }
 
@@ -283,6 +285,7 @@ pub(super) async fn ws_quotas_put(
             now,
         );
     }
+    state.runtime.invalidate_workspace_meta(&id);
     Ok(Json(json!({ "data": { "quotas": body } })).into_response())
 }
 
@@ -757,6 +760,7 @@ pub(super) async fn ws_auth_put(
         );
         saved
     };
+    state.runtime.invalidate_workspace_meta(&id);
     let summary_mode = token_repo::summarize_auth_mode(&saved_methods);
     Ok(Json(json!({
         "data": {

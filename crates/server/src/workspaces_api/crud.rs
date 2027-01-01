@@ -306,6 +306,7 @@ pub async fn workspaces_create(
         );
         (ws, rt, shared)
     };
+    state.runtime.invalidate_workspace_meta(&ws.id);
 
     let mut warnings: Vec<&str> = Vec::new();
     if shared_dir_count > 1 {
@@ -498,6 +499,7 @@ pub async fn workspaces_patch(
         );
         (ws, rt)
     };
+    state.runtime.invalidate_workspace_meta(&id);
 
     if has_gate_update {
         let (prev_gates, next_gates) = super::persist_workspace_gates(
@@ -789,6 +791,7 @@ pub async fn workspaces_delete(
             now,
         );
     }
+    state.runtime.invalidate_workspace_meta(&ws.id);
 
     Ok(Json(json!({ "data": { "deleted": true, "id": ws.id } })).into_response())
 }
@@ -835,6 +838,7 @@ pub async fn workspaces_clone(
         );
         (ws, rt)
     };
+    state.runtime.invalidate_workspace_meta(&ws.id);
 
     Ok((
         StatusCode::CREATED,
@@ -1073,6 +1077,7 @@ pub async fn workspaces_import_bundle(
         );
         (reloaded, rt)
     };
+    state.runtime.invalidate_workspace_meta(&ws.id);
 
     Ok((
         StatusCode::CREATED,

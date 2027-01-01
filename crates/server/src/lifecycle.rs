@@ -247,24 +247,32 @@ impl WorkspaceSupervisor {
         // an automatic port is obtained or when the operator performs a Port Reset.
         // That way both force-close (Ctrl+C) and a normal restart always use the same port.
         if (preferred.is_none() || reset_requested) && actual_port >= 1024 {
-            let db = mcp_studio_core::lock(&state.runtime.db);
-            if let Err(e) = workspaces::update(
-                db.conn(),
-                workspace_id,
-                &workspaces::WorkspacePatch {
-                    preferred_port: Some(Some(actual_port)),
-                    ..Default::default()
-                },
-                now,
-            ) {
-                state.control.logger.warn(
-                    "failed to persist workspace permanent port",
-                    &[
-                        field("workspace_id", workspace_id),
-                        field("workspace", &ws.slug),
-                        field("error", &e.to_string()),
-                    ],
-                );
+            let updated = {
+                let db = mcp_studio_core::lock(&state.runtime.db);
+                if let Err(e) = workspaces::update(
+                    db.conn(),
+                    workspace_id,
+                    &workspaces::WorkspacePatch {
+                        preferred_port: Some(Some(actual_port)),
+                        ..Default::default()
+                    },
+                    now,
+                ) {
+                    state.control.logger.warn(
+                        "failed to persist workspace permanent port",
+                        &[
+                            field("workspace_id", workspace_id),
+                            field("workspace", &ws.slug),
+                            field("error", &e.to_string()),
+                        ],
+                    );
+                    false
+                } else {
+                    true
+                }
+            };
+            if updated {
+                state.runtime.invalidate_workspace_meta(workspace_id);
             }
         }
 

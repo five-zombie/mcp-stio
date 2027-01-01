@@ -2999,6 +2999,7 @@ func move_unit(delta: float) -> void:
         )
         .unwrap();
     }
+    rt.invalidate_workspace_meta(&ws_id);
     let gd_syms = rt
         .call_in_workspace(
             &ws_id,
@@ -7565,6 +7566,7 @@ func move_unit(delta: float) -> void:
         )
         .unwrap();
     }
+    rt.invalidate_workspace_meta(&ws_id);
 
     // Delegated session remains allowed under Critical (reaches LSP adapter -> ast_error because no
     // GDScript LSP binary is installed, never lsp_not_delegated or memory_pressure).
@@ -8193,9 +8195,11 @@ async fn t_sh_4_policy_quota_and_delegations_fail_closed_on_db_errors() {
             .execute("UPDATE workspace_quotas SET max_daily_tokens = 0", [])
             .unwrap();
     }
+    rt.invalidate_workspace_meta(&ws_id);
     assert!(matches!(
         rt.check_workspace_quota(&ws_id, now).unwrap_err(),
-        QuotaCheckError::Db(ref tf) if tf.code == "db_error"
+        QuotaCheckError::Db(ref tf)
+            if tf.code == "db_error" && tf.message.contains("symbol count")
     ));
     assert_eq!(rt.metrics.persist_errors.load(Ordering::Relaxed), 3);
     {
@@ -8204,9 +8208,11 @@ async fn t_sh_4_policy_quota_and_delegations_fail_closed_on_db_errors() {
             .execute("DROP TABLE workspace_quotas", [])
             .unwrap();
     }
+    rt.invalidate_workspace_meta(&ws_id);
     assert!(matches!(
         rt.check_workspace_quota(&ws_id, now).unwrap_err(),
-        QuotaCheckError::Db(ref tf) if tf.code == "db_error"
+        QuotaCheckError::Db(ref tf)
+            if tf.code == "db_error" && tf.message.contains("workspace quotas")
     ));
     assert_eq!(rt.metrics.persist_errors.load(Ordering::Relaxed), 4);
 

@@ -614,6 +614,7 @@ pub async fn workspaces_config_sync_apply(
         );
         (target, changes, ws, rt)
     };
+    state.runtime.invalidate_workspace_meta(&ws.id);
 
     Ok(Json(json!({
         "data": {

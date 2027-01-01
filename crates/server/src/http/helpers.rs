@@ -280,10 +280,11 @@ pub(super) fn extract_body_session_id(body: &[u8]) -> BodySessionId {
 /// listener address, never a request's Host or forwarding headers.
 pub(crate) fn resource_base(state: &AppState, workspace_id: &str) -> Result<String, String> {
     let port = state.control.supervisor.actual_port(workspace_id);
-    {
-        let db = crate::timing::lock_db_timed(&state.runtime.db);
-        match mcp_studio_storage::tunnels::get_config(db.conn(), workspace_id) {
-            Ok(Some(t)) if t.provider != "none" => {
+    match state.runtime.cached_tunnel_config(workspace_id) {
+        Ok(t_opt) => {
+            if let Some(t) = t_opt.as_ref()
+                && t.provider != "none"
+            {
                 if let Some(pub_url) = t.public_url.as_deref()
                     && !pub_url.trim().is_empty()
                 {
@@ -295,53 +296,52 @@ pub(crate) fn resource_base(state: &AppState, workspace_id: &str) -> Result<Stri
                     return Ok(format!("https://{}", hostname.trim().trim_end_matches('/')));
                 }
             }
-            Ok(_) => {}
-            Err(e) => {
-                state
-                    .runtime
-                    .metrics
-                    .persist_errors
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                state.control.logger.warn(
-                    "failed to load tunnel config for oauth resource_base",
-                    &[
-                        crate::logging::field("workspace_id", workspace_id),
-                        crate::logging::field("error", &e.to_string()),
-                    ],
-                );
-                return Err(format!("failed to load tunnel config: {e}"));
-            }
         }
-        match mcp_studio_storage::workspaces::get(db.conn(), workspace_id) {
-            Ok(Some(ws)) => {
-                let effective_port = port.or_else(|| {
-                    ws.preferred_port
-                        .and_then(|p| u16::try_from(p).ok())
-                        .filter(|&p| p != 0)
-                });
-                if let Some(p) = effective_port
-                    && let Ok(addr) = crate::config::bind_address(&ws.host, p)
-                {
-                    return Ok(format!("http://{addr}"));
-                }
-                return Ok(format!("http://{}", crate::control::host_bracket(&ws.host)));
+        Err(e) => {
+            state
+                .runtime
+                .metrics
+                .persist_errors
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            state.control.logger.warn(
+                "failed to load tunnel config for oauth resource_base",
+                &[
+                    crate::logging::field("workspace_id", workspace_id),
+                    crate::logging::field("error", &e),
+                ],
+            );
+            return Err(format!("failed to load tunnel config: {e}"));
+        }
+    }
+    match state.runtime.cached_workspace(workspace_id) {
+        Ok(Some(ws)) => {
+            let effective_port = port.or_else(|| {
+                ws.preferred_port
+                    .and_then(|p| u16::try_from(p).ok())
+                    .filter(|&p| p != 0)
+            });
+            if let Some(p) = effective_port
+                && let Ok(addr) = crate::config::bind_address(&ws.host, p)
+            {
+                return Ok(format!("http://{addr}"));
             }
-            Ok(None) => {}
-            Err(e) => {
-                state
-                    .runtime
-                    .metrics
-                    .persist_errors
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                state.control.logger.warn(
-                    "failed to load workspace for oauth resource_base",
-                    &[
-                        crate::logging::field("workspace_id", workspace_id),
-                        crate::logging::field("error", &e.to_string()),
-                    ],
-                );
-                return Err(format!("failed to load workspace: {e}"));
-            }
+            return Ok(format!("http://{}", crate::control::host_bracket(&ws.host)));
+        }
+        Ok(None) => {}
+        Err(e) => {
+            state
+                .runtime
+                .metrics
+                .persist_errors
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            state.control.logger.warn(
+                "failed to load workspace for oauth resource_base",
+                &[
+                    crate::logging::field("workspace_id", workspace_id),
+                    crate::logging::field("error", &e),
+                ],
+            );
+            return Err(format!("failed to load workspace: {e}"));
         }
     }
     Ok(format!("http://{}", std::net::Ipv4Addr::LOCALHOST))
@@ -475,30 +475,27 @@ pub(super) fn check_lsp_exec_gate(
     session_id: &str,
     now: i64,
 ) -> Result<(), AuthDenied> {
-    let ws_sym_mode = {
-        let conn = crate::timing::lock_db_timed(&state.runtime.db);
-        match mcp_studio_storage::workspaces::get(conn.conn(), workspace_id) {
-            Ok(ws) => ws.map(|w| w.symbol_source),
-            Err(e) => {
-                state
-                    .runtime
-                    .metrics
-                    .persist_errors
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                state.control.logger.warn(
-                    "failed to load workspace symbol_source for lsp_exec gate",
-                    &[
-                        crate::logging::field("workspace_id", workspace_id),
-                        crate::logging::field("tool", tool_name),
-                        crate::logging::field("error", &e.to_string()),
-                    ],
-                );
-                return Err(AuthDenied::new(
-                    500,
-                    "db_error",
-                    format!("failed to load workspace symbol_source: {e}"),
-                ));
-            }
+    let ws_sym_mode = match state.runtime.cached_workspace(workspace_id) {
+        Ok(ws) => ws.map(|w| w.symbol_source.clone()),
+        Err(e) => {
+            state
+                .runtime
+                .metrics
+                .persist_errors
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            state.control.logger.warn(
+                "failed to load workspace symbol_source for lsp_exec gate",
+                &[
+                    crate::logging::field("workspace_id", workspace_id),
+                    crate::logging::field("tool", tool_name),
+                    crate::logging::field("error", &e),
+                ],
+            );
+            return Err(AuthDenied::new(
+                500,
+                "db_error",
+                format!("failed to load workspace symbol_source: {e}"),
+            ));
         }
     };
     if crate::tools::requires_lsp_exec_delegation(tool_name, ws_sym_mode.as_deref()) {
@@ -1035,16 +1032,15 @@ pub(super) fn workspace_headers(
     runtime: &ToolRuntime,
     workspace_id: &str,
 ) -> Result<WorkspaceHeaderPolicy, (mcp::HandleResult, String)> {
-    let db = crate::timing::lock_db_timed(&runtime.db);
-    let ws = match mcp_studio_storage::workspaces::get(db.conn(), workspace_id) {
-        Ok(Some(ws)) => ws,
+    let req = match runtime.cached_require_headers(workspace_id) {
+        Ok(Some(req)) => req,
         Ok(None) => {
             return Err((
                 mcp::HandleResult::error(404, None, -32001, "workspace not found"),
                 "workspace not found".to_string(),
             ));
         }
-        Err(err) => {
+        Err(crate::tools::WorkspaceMetaError::Db(err)) => {
             return Err((
                 mcp::HandleResult::error(
                     500,
@@ -1055,25 +1051,40 @@ pub(super) fn workspace_headers(
                 format!("database error loading workspace header policy: {err}"),
             ));
         }
+        Err(crate::tools::WorkspaceMetaError::InvalidJson { field, detail }) => {
+            return Err((
+                mcp::HandleResult::error(500, None, -32603, "invalid workspace header policy"),
+                format!("invalid {field}: {detail}"),
+            ));
+        }
     };
-    let req: Vec<String> = serde_json::from_str(&ws.require_headers_json).map_err(|err| {
-        (
-            mcp::HandleResult::error(500, None, -32603, "invalid workspace header policy"),
-            format!("invalid require_headers_json: {err}"),
-        )
-    })?;
-    let resp: Vec<(String, String)> = serde_json::from_str::<
-        std::collections::HashMap<String, String>,
-    >(&ws.response_headers_json)
-    .map_err(|err| {
-        (
-            mcp::HandleResult::error(500, None, -32603, "invalid workspace header policy"),
-            format!("invalid response_headers_json: {err}"),
-        )
-    })?
-    .into_iter()
-    .collect();
-    Ok((req, resp))
+    let resp = match runtime.cached_response_headers(workspace_id) {
+        Ok(Some(resp)) => resp,
+        Ok(None) => {
+            return Err((
+                mcp::HandleResult::error(404, None, -32001, "workspace not found"),
+                "workspace not found".to_string(),
+            ));
+        }
+        Err(crate::tools::WorkspaceMetaError::Db(err)) => {
+            return Err((
+                mcp::HandleResult::error(
+                    500,
+                    None,
+                    -32603,
+                    "failed to load workspace header policy",
+                ),
+                format!("database error loading workspace header policy: {err}"),
+            ));
+        }
+        Err(crate::tools::WorkspaceMetaError::InvalidJson { field, detail }) => {
+            return Err((
+                mcp::HandleResult::error(500, None, -32603, "invalid workspace header policy"),
+                format!("invalid {field}: {detail}"),
+            ));
+        }
+    };
+    Ok((req.as_ref().clone(), resp.as_ref().clone()))
 }
 
 pub(super) fn check_required_headers<'a>(

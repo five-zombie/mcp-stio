@@ -126,26 +126,25 @@ pub(super) fn workspace_oauth_enabled(
     state: &AppState,
     workspace_id: &str,
 ) -> Result<bool, String> {
-    let enabled = repo::workspace_has_oauth_enabled(
-        mcp_studio_core::lock(&state.runtime.db).conn(),
-        workspace_id,
-        None,
-    )
-    .map_err(|e| {
-        state
-            .runtime
-            .metrics
-            .persist_errors
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        state.control.logger.warn(
-            "failed to load workspace oauth methods",
-            &[
-                crate::logging::field("workspace_id", workspace_id),
-                crate::logging::field("error", &e.to_string()),
-            ],
-        );
-        format!("failed to load workspace oauth methods: {e}")
-    })?;
+    let methods = state
+        .runtime
+        .cached_auth_methods(workspace_id)
+        .map_err(|e| {
+            state
+                .runtime
+                .metrics
+                .persist_errors
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            state.control.logger.warn(
+                "failed to load workspace oauth methods",
+                &[
+                    crate::logging::field("workspace_id", workspace_id),
+                    crate::logging::field("error", &e.to_string()),
+                ],
+            );
+            format!("failed to load workspace oauth methods: {e}")
+        })?;
+    let enabled = crate::auth::workspace_oauth_active(&methods, None);
     if !enabled {
         return Ok(false);
     }

@@ -2871,6 +2871,7 @@ async fn mcp_lsp_exec_requires_session_delegation_across_direct_batch_revoke_and
         )
         .unwrap();
     }
+    state.runtime.invalidate_workspace_meta(&ws_id);
     let res_auto = call_tool(
         50,
         serde_json::json!({
@@ -3526,6 +3527,9 @@ async fn mcp_tool_groups_g1_g4a_e2e_security_parity_and_modes() {
         )
         .unwrap();
     }
+    state
+        .runtime
+        .invalidate_workspace_meta(auth::default_workspace());
     let list_flat = rpc(
         full_token.clone(),
         full_sid_hdr.clone(),
@@ -3553,6 +3557,9 @@ async fn mcp_tool_groups_g1_g4a_e2e_security_parity_and_modes() {
         )
         .unwrap();
     }
+    state
+        .runtime
+        .invalidate_workspace_meta(auth::default_workspace());
 
     // 4. tools.schema on-demand: returns group schema, rejects denied tool with 403 tool_denied
     let grp_schema_res = rpc(
@@ -3765,6 +3772,9 @@ async fn mcp_tool_groups_g1_g4a_e2e_security_parity_and_modes() {
         )
         .unwrap();
     }
+    state
+        .runtime
+        .invalidate_workspace_meta(auth::default_workspace());
     let lsp_denied = rpc(
         full_token.clone(),
         full_sid_hdr.clone(),
@@ -6226,6 +6236,7 @@ async fn t_sh_3_http_session_cors_and_health_fail_closed_on_db_errors() {
         )
         .unwrap();
     }
+    cors_state.runtime.invalidate_workspace_meta(&cors_ws);
     let oauth_bad_req = cors_app
         .clone()
         .oneshot(
@@ -6268,6 +6279,7 @@ async fn t_sh_3_http_session_cors_and_health_fail_closed_on_db_errors() {
         .unwrap();
         conn.conn().execute("DROP TABLE tunnel_config", []).unwrap();
     }
+    cors_state.runtime.invalidate_workspace_meta(&cors_ws);
     let opt_no_tunnel = cors_app
         .clone()
         .oneshot(
@@ -6320,6 +6332,7 @@ async fn t_sh_3_http_session_cors_and_health_fail_closed_on_db_errors() {
         let conn = mcp_studio_core::lock(&cors_state.runtime.db);
         conn.conn().execute("DROP TABLE workspaces", []).unwrap();
     }
+    cors_state.runtime.invalidate_workspace_meta(&cors_ws);
     let healthz_no_ws = cors_app
         .clone()
         .oneshot(request(Method::GET, "/healthz", None, None))
@@ -7390,4 +7403,392 @@ async fn t_perf_2_1_single_pass_large_scan_and_async_sse_trace() {
     let recent = state.control.request_traces.recent(&ws_id);
     assert_eq!(recent.len(), 1);
     assert_eq!(recent[0].rpc_method.as_deref(), Some("initialize"));
+}
+
+#[tokio::test]
+async fn t_perf_2_2_http_sync_invalidation_and_uncached_token_revoke() {
+    use mcp_studio_storage::accounts;
+
+    let (state, token) = bearer_state(&["tools:read"]);
+    const CP_HOST: &str = "127.0.0.1:8787";
+    let ws_id = auth::default_workspace();
+    let mcp_app = mcp_router(state.max_body).with_state(state.clone());
+    let cp_app = crate::control::router(state.clone());
+
+    let (op_cookie, op_csrf) = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let h = accounts::hash_password("strong-pass-2026").unwrap();
+        accounts::create_user(db.conn(), "admin", "Admin", &h, 10).unwrap();
+        let t = accounts::new_token();
+        let c = accounts::new_token();
+        let th = accounts::token_hash(&t);
+        let ch = accounts::token_hash(&c);
+        accounts::insert_session(
+            db.conn(),
+            &accounts::NewSession {
+                token_hash: &th,
+                csrf_hash: &ch,
+                user_id: 1,
+                now: now_ms(),
+                expires_at: now_ms() + 3_600_000,
+                ip: Some("127.0.0.1"),
+                user_agent: None,
+            },
+        )
+        .unwrap();
+        (format!("{}={t}", crate::control::SESSION_COOKIE), c)
+    };
+
+    let cp_req = |method: Method, uri: String, body: serde_json::Value| {
+        let app = cp_app.clone();
+        let cookie = op_cookie.clone();
+        let csrf = op_csrf.clone();
+        async move {
+            app.oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("host", CP_HOST)
+                    .header(axum::http::header::COOKIE, cookie)
+                    .header("x-csrf-token", csrf)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    // 1. Warm cache with initialize + tools/list (grouped mode).
+    let init_res = mcp_app
+        .clone()
+        .oneshot(request(Method::POST, "/mcp", Some(&token), None))
+        .await
+        .unwrap();
+    assert_eq!(init_res.status(), StatusCode::OK);
+    let hdr_sid = init_res
+        .headers()
+        .get(mcp::SESSION_HEADER)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let list_grouped = mcp_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header("host", HOST)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .header(mcp::SESSION_HEADER, &hdr_sid)
+                .body(Body::from(
+                    r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_grouped.status(), StatusCode::OK);
+    let grouped_len = json_body(list_grouped).await["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert!(grouped_len < crate::tools::TOOLS.len());
+
+    // 2. ws_cors_put synchronously invalidates CORS cache.
+    let cors_allow = cp_req(
+        Method::PUT,
+        format!("/api/v1/workspaces/{ws_id}/cors"),
+        serde_json::json!({
+            "mode": "custom",
+            "allowed_origins": ["https://allowed.example.com"]
+        }),
+    )
+    .await;
+    assert_eq!(cors_allow.status(), StatusCode::OK);
+    let opt_ok = mcp_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/mcp")
+                .header("host", HOST)
+                .header("origin", "https://allowed.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(opt_ok.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        opt_ok
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("https://allowed.example.com")
+    );
+
+    let cors_block = cp_req(
+        Method::PUT,
+        format!("/api/v1/workspaces/{ws_id}/cors"),
+        serde_json::json!({
+            "mode": "custom",
+            "allowed_origins": ["https://other.example.com"]
+        }),
+    )
+    .await;
+    assert_eq!(cors_block.status(), StatusCode::OK);
+    let opt_denied = mcp_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/mcp")
+                .header("host", HOST)
+                .header("origin", "https://allowed.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(opt_denied.status(), StatusCode::FORBIDDEN);
+
+    // 3. ws_headers_put synchronously invalidates require/response header cache.
+    let hdr_put = cp_req(
+        Method::PUT,
+        format!("/api/v1/workspaces/{ws_id}/headers"),
+        serde_json::json!({
+            "response_headers": { "X-Custom-Resp": "v1" },
+            "require_headers": ["X-Custom-Req"]
+        }),
+    )
+    .await;
+    assert_eq!(hdr_put.status(), StatusCode::OK);
+    let missing_hdr = mcp_app
+        .clone()
+        .oneshot(request(Method::POST, "/mcp", Some(&token), None))
+        .await
+        .unwrap();
+    assert_eq!(missing_hdr.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        missing_hdr
+            .headers()
+            .get("x-custom-resp")
+            .and_then(|v| v.to_str().ok()),
+        Some("v1")
+    );
+    let with_hdr = mcp_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header("host", HOST)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .header("x-custom-req", "present")
+                .body(initialize_body())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(with_hdr.status(), StatusCode::OK);
+    assert_eq!(
+        with_hdr
+            .headers()
+            .get("x-custom-resp")
+            .and_then(|v| v.to_str().ok()),
+        Some("v1")
+    );
+    // Clear required headers for subsequent checks.
+    assert_eq!(
+        cp_req(
+            Method::PUT,
+            format!("/api/v1/workspaces/{ws_id}/headers"),
+            serde_json::json!({
+                "response_headers": {},
+                "require_headers": []
+            }),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    // 4. ws_quotas_put synchronously invalidates cached_quotas.
+    let q_put = cp_req(
+        Method::PUT,
+        format!("/api/v1/workspaces/{ws_id}/quotas"),
+        serde_json::json!({ "max_tool_calls_per_minute": 7 }),
+    )
+    .await;
+    assert_eq!(q_put.status(), StatusCode::OK);
+    assert_eq!(
+        state
+            .runtime
+            .cached_quotas(ws_id)
+            .unwrap()
+            .max_tool_calls_per_minute,
+        7
+    );
+
+    // 5. workspaces_patch synchronously invalidates tool_list_mode cache.
+    let patch_res = cp_req(
+        Method::PATCH,
+        format!("/api/v1/workspaces/{ws_id}"),
+        serde_json::json!({ "tool_list_mode": "flat" }),
+    )
+    .await;
+    assert_eq!(patch_res.status(), StatusCode::OK);
+    let list_flat = mcp_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header("host", HOST)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .header(mcp::SESSION_HEADER, &hdr_sid)
+                .body(Body::from(
+                    r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_flat.status(), StatusCode::OK);
+    let flat_len = json_body(list_flat).await["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .len();
+    let expected_flat =
+        crate::tools::tools_list_json_filtered(&state.runtime, ws_id, &["tools:read".to_string()])
+            ["tools"]
+            .as_array()
+            .unwrap()
+            .len();
+    assert_eq!(flat_len, expected_flat);
+    assert!(flat_len > grouped_len);
+
+    // 6. ws_auth_put synchronously invalidates auth_methods & challenge cache.
+    let auth_oauth = cp_req(
+        Method::PUT,
+        format!("/api/v1/workspaces/{ws_id}/auth"),
+        serde_json::json!({
+            "auth_methods": [
+                { "method": "oauth", "applies_to": "all", "enabled": true }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(auth_oauth.status(), StatusCode::OK);
+    let oauth_401 = mcp_app
+        .clone()
+        .oneshot(request(Method::POST, "/mcp", None, None))
+        .await
+        .unwrap();
+    assert_eq!(oauth_401.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        oauth_401
+            .headers()
+            .get("www-authenticate")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("resource_metadata=")
+    );
+
+    let auth_bearer = cp_req(
+        Method::PUT,
+        format!("/api/v1/workspaces/{ws_id}/auth"),
+        serde_json::json!({
+            "auth_methods": [
+                { "method": "bearer", "applies_to": "all", "enabled": true }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(auth_bearer.status(), StatusCode::OK);
+    let bearer_401 = mcp_app
+        .clone()
+        .oneshot(request(Method::POST, "/mcp", None, None))
+        .await
+        .unwrap();
+    assert_eq!(bearer_401.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        bearer_401
+            .headers()
+            .get("www-authenticate")
+            .and_then(|v| v.to_str().ok()),
+        Some("Bearer realm=\"mcp-studio\"")
+    );
+
+    // 7. Token revoke is immediately enforced while workspace_meta_cache remains warm (uncached verify_token).
+    let tok_create = cp_req(
+        Method::POST,
+        format!("/api/v1/workspaces/{ws_id}/tokens"),
+        serde_json::json!({ "name": "temp", "scopes": ["tools:read"] }),
+    )
+    .await;
+    assert_eq!(tok_create.status(), StatusCode::CREATED);
+    let tok_json = json_body(tok_create).await;
+    let tok_id = tok_json["data"]["id"].as_str().unwrap().to_string();
+    let tok_plain = tok_json["data"]["token"].as_str().unwrap().to_string();
+
+    assert_eq!(
+        mcp_app
+            .clone()
+            .oneshot(request(Method::POST, "/mcp", Some(&tok_plain), None))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let epoch_before_revoke = mcp_studio_core::lock(&state.runtime.workspace_meta_cache).epoch();
+    let revoke_res = cp_req(
+        Method::DELETE,
+        format!("/api/v1/tokens/{tok_id}"),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(revoke_res.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        mcp_studio_core::lock(&state.runtime.workspace_meta_cache).epoch(),
+        epoch_before_revoke
+    );
+    assert_eq!(
+        mcp_app
+            .clone()
+            .oneshot(request(Method::POST, "/mcp", Some(&tok_plain), None))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 8. workspaces_delete synchronously evicts workspace metadata from cache.
+    let slug = state
+        .runtime
+        .cached_workspace(ws_id)
+        .unwrap()
+        .unwrap()
+        .slug
+        .clone();
+    let del_res = cp_req(
+        Method::DELETE,
+        format!("/api/v1/workspaces/{ws_id}"),
+        serde_json::json!({ "confirm_slug": slug }),
+    )
+    .await;
+    assert_eq!(del_res.status(), StatusCode::OK);
+    assert!(state.runtime.cached_workspace(ws_id).unwrap().is_none());
+    let post_del = mcp_app
+        .oneshot(request(Method::POST, "/mcp", Some(&token), None))
+        .await
+        .unwrap();
+    assert_eq!(post_del.status(), StatusCode::INTERNAL_SERVER_ERROR);
 }

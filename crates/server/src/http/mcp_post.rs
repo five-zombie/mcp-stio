@@ -493,22 +493,19 @@ pub(super) async fn mcp_post_for(
             if let Err(d) = auth::check_scope(&principal, "tools:read") {
                 return apply_response_headers(auth_denied(d), &response_headers);
             }
-            let tool_list_mode = {
-                let conn = crate::timing::lock_db_timed(&state.runtime.db);
-                match mcp_studio_storage::workspaces::get(conn.conn(), &principal.workspace_id) {
-                    Ok(Some(w)) => w.tool_list_mode,
-                    Ok(None) => mcp_studio_storage::workspaces::DEFAULT_TOOL_LIST_MODE.to_string(),
-                    Err(e) => {
-                        return apply_response_headers(
-                            to_response(mcp::HandleResult::error(
-                                500,
-                                parsed.req_id.as_ref(),
-                                -32603,
-                                &format!("failed to load workspace tool_list_mode: {e}"),
-                            )),
-                            &response_headers,
-                        );
-                    }
+            let tool_list_mode = match state.runtime.cached_workspace(&principal.workspace_id) {
+                Ok(Some(w)) => w.tool_list_mode.clone(),
+                Ok(None) => mcp_studio_storage::workspaces::DEFAULT_TOOL_LIST_MODE.to_string(),
+                Err(e) => {
+                    return apply_response_headers(
+                        to_response(mcp::HandleResult::error(
+                            500,
+                            parsed.req_id.as_ref(),
+                            -32603,
+                            &format!("failed to load workspace tool_list_mode: {e}"),
+                        )),
+                        &response_headers,
+                    );
                 }
             };
             let upstream_tools = state.control.proxy.aggregated_tools_json(

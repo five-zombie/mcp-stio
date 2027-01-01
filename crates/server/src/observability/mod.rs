@@ -107,6 +107,24 @@ pub async fn workspace_metrics(
         .collect();
 
     let today_bucket = mcp_studio_core::policy::utc_bucket_day(now);
+    let metrics_db_err = |ctx: &str, err: String| {
+        state.control.logger.error(
+            ctx,
+            &[
+                crate::logging::field("workspace_id", &ws.id),
+                crate::logging::field("error", &err),
+            ],
+        );
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "db_error",
+            "database error",
+        )
+    };
+    let quotas = state
+        .runtime
+        .cached_quotas(&ws.id)
+        .map_err(|e| metrics_db_err("failed to read workspace quotas for metrics", e))?;
     let (
         rt,
         total_calls_db,
@@ -114,7 +132,6 @@ pub async fn workspace_metrics(
         frozen_tickets,
         unfinished_tickets,
         active_sessions,
-        quotas,
         token_analytics,
         persisted_srp_violations,
         persisted_srp_waivers,
@@ -122,20 +139,6 @@ pub async fn workspace_metrics(
     ) = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
         let c = conn.conn();
-        let metrics_db_err = |ctx: &str, err: String| {
-            state.control.logger.error(
-                ctx,
-                &[
-                    crate::logging::field("workspace_id", &ws.id),
-                    crate::logging::field("error", &err),
-                ],
-            );
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "db_error",
-                "database error",
-            )
-        };
         let rt = workspaces::get_runtime(c, &ws.id).map_err(|e| {
             metrics_db_err(
                 "failed to read workspace runtime for metrics",
@@ -186,9 +189,7 @@ pub async fn workspace_metrics(
             .map_err(|e| {
                 metrics_db_err("failed to count active sessions for metrics", e.to_string())
             })?;
-        let quotas = workspaces::get_quotas(c, &ws.id).map_err(|e| {
-            metrics_db_err("failed to read workspace quotas for metrics", e.to_string())
-        })?;
+
         let token_analytics =
             workspaces::get_token_analytics(c, &ws.id, &today_bucket).map_err(|e| {
                 metrics_db_err("failed to read token analytics for metrics", e.to_string())
@@ -251,7 +252,6 @@ pub async fn workspace_metrics(
             frozen,
             unfinished,
             sessions_n,
-            quotas,
             token_analytics,
             srp_v_db,
             srp_w_db,
@@ -327,7 +327,7 @@ pub async fn workspace_metrics(
                 "actual_port": rt.as_ref().and_then(|r| r.actual_port),
                 "active_dashboard_sessions": active_sessions,
             },
-            "quotas": quotas,
+            "quotas": quotas.as_ref(),
             "token_analytics": token_analytics,
             "srp": {
                 "mode": srp_mode.as_str(),

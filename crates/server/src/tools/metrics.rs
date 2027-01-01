@@ -92,19 +92,19 @@ impl ToolRuntime {
         let delta_saved_tokens = delta_saved_bytes / 4;
         let bucket = mcp_studio_core::policy::utc_bucket_day(now_ms);
 
-        let db = crate::timing::lock_db_timed(&self.db);
-        let cfg = match mcp_studio_storage::workspaces::get_quotas(db.conn(), workspace_id) {
+        let cfg = match self.cached_quotas(workspace_id) {
             Ok(cfg) => cfg,
             Err(e) => {
                 self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
                 eprintln!(
                     "warn: failed to load workspace quotas for analytics (workspace_id={workspace_id}): {e}"
                 );
-                Default::default()
+                std::sync::Arc::new(Default::default())
             }
         };
         let cost_micros =
             mcp_studio_core::policy::estimate_cost_micros(input_tokens, output_tokens, &cfg);
+        let db = crate::timing::lock_db_timed(&self.db);
         if mcp_studio_storage::workspaces::record_token_usage(
             db.conn(),
             workspace_id,

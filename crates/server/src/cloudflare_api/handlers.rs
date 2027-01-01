@@ -248,134 +248,143 @@ async fn persist_remote_config_and_secrets(
         updated_at: now,
     };
 
-    let db = mcp_studio_core::lock(&state.runtime.db);
-    let saved_cfg =
-        tunnels::upsert_cf_remote_config(db.conn(), &cfg, now).map_err(map_storage_err)?;
+    let mut workspace_tunnel_updated = false;
+    let db_res: Result<(), ApiError> = (|| {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let saved_cfg =
+            tunnels::upsert_cf_remote_config(db.conn(), &cfg, now).map_err(map_storage_err)?;
 
-    // Auto-propagate `[subdomain].[zone_name]` to the owner's primary tunnel hostname
-    if let Some(composed) = saved_cfg.composed_hostname() {
-        if owner_type == CF_REMOTE_OWNER_WORKSPACE {
-            let existing_tun = tunnels::get_config(db.conn(), owner_id).map_err(map_storage_err)?;
-            let next_tun = match existing_tun {
-                Some(mut t) => {
-                    t.provider = "cloudflare".into();
-                    t.hostname = Some(composed);
-                    t.public_url = None;
-                    t.updated_at = now;
-                    t
-                }
-                None => TunnelConfig {
-                    workspace_id: owner_id.to_string(),
-                    provider: "cloudflare".into(),
-                    hostname: Some(composed),
-                    public_url: None,
-                    command: None,
-                    auto_start: false,
-                    health_path: "/health".into(),
-                    trusted_proxy_cidrs_json: "[]".into(),
-                    verify_public_url: false,
-                    cf_access_team_domain: None,
-                    cf_access_aud: None,
-                    cf_access_jwks_url: None,
-                    updated_at: now,
-                },
-            };
-            tunnels::upsert_config(db.conn(), &next_tun, now).map_err(map_storage_err)?;
-        } else if owner_type == CF_REMOTE_OWNER_PROXY {
-            let existing_px_tun =
-                proxy_repo::get_tunnel(db.conn(), owner_id).map_err(map_proxy_err)?;
-            let tun_id_to_keep = saved_cfg.tunnel_id.as_deref().or_else(|| {
-                existing_px_tun
-                    .as_ref()
-                    .and_then(|t| t.tunnel_id.as_deref())
-            });
-            proxy_repo::upsert_tunnel(
+        // Auto-propagate `[subdomain].[zone_name]` to the owner's primary tunnel hostname
+        if let Some(composed) = saved_cfg.composed_hostname() {
+            if owner_type == CF_REMOTE_OWNER_WORKSPACE {
+                let existing_tun =
+                    tunnels::get_config(db.conn(), owner_id).map_err(map_storage_err)?;
+                let next_tun = match existing_tun {
+                    Some(mut t) => {
+                        t.provider = "cloudflare".into();
+                        t.hostname = Some(composed);
+                        t.public_url = None;
+                        t.updated_at = now;
+                        t
+                    }
+                    None => TunnelConfig {
+                        workspace_id: owner_id.to_string(),
+                        provider: "cloudflare".into(),
+                        hostname: Some(composed),
+                        public_url: None,
+                        command: None,
+                        auto_start: false,
+                        health_path: "/health".into(),
+                        trusted_proxy_cidrs_json: "[]".into(),
+                        verify_public_url: false,
+                        cf_access_team_domain: None,
+                        cf_access_aud: None,
+                        cf_access_jwks_url: None,
+                        updated_at: now,
+                    },
+                };
+                tunnels::upsert_config(db.conn(), &next_tun, now).map_err(map_storage_err)?;
+                workspace_tunnel_updated = true;
+            } else if owner_type == CF_REMOTE_OWNER_PROXY {
+                let existing_px_tun =
+                    proxy_repo::get_tunnel(db.conn(), owner_id).map_err(map_proxy_err)?;
+                let tun_id_to_keep = saved_cfg.tunnel_id.as_deref().or_else(|| {
+                    existing_px_tun
+                        .as_ref()
+                        .and_then(|t| t.tunnel_id.as_deref())
+                });
+                proxy_repo::upsert_tunnel(
+                    db.conn(),
+                    owner_id,
+                    "cloudflare",
+                    Some(&composed),
+                    tun_id_to_keep,
+                    now,
+                )
+                .map_err(map_proxy_err)?;
+            }
+        }
+
+        if body.clear_override_api_token {
+            secrets::delete_secret(
                 db.conn(),
+                secret_owner_type,
                 owner_id,
-                "cloudflare",
-                Some(&composed),
-                tun_id_to_keep,
+                CF_API_TOKEN_SECRET_NAME,
+            )
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "secret_error",
+                    "failed to clear override Cloudflare API token",
+                )
+            })?;
+        }
+        if body.clear_global_api_token {
+            secrets::delete_secret(
+                db.conn(),
+                SecretOwnerType::Tunnel,
+                CF_GLOBAL_SECRET_OWNER_ID,
+                CF_API_TOKEN_SECRET_NAME,
+            )
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "secret_error",
+                    "failed to clear global Cloudflare API token",
+                )
+            })?;
+        }
+
+        if let Some(ref raw_tok) = new_token {
+            let kv = secrets::current_key_version(db.conn()).map_err(|_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "secret_error",
+                    "failed to read current key_version",
+                )
+            })?;
+            let (target_owner_type, target_owner_id) = if body.save_token_as_global {
+                (SecretOwnerType::Tunnel, CF_GLOBAL_SECRET_OWNER_ID)
+            } else {
+                (secret_owner_type, owner_id)
+            };
+            secrets::put_secret(
+                db.conn(),
+                &state.runtime.master_key.key,
+                kv,
+                target_owner_type,
+                target_owner_id,
+                CF_API_TOKEN_SECRET_NAME,
+                raw_tok.as_bytes(),
                 now,
             )
-            .map_err(map_proxy_err)?;
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "secret_error",
+                    "failed to store encrypted Cloudflare API token",
+                )
+            })?;
         }
-    }
 
-    if body.clear_override_api_token {
-        secrets::delete_secret(
+        let uid = user_id.to_string();
+        audit_conn_target(
+            &state.control.logger,
             db.conn(),
-            secret_owner_type,
-            owner_id,
-            CF_API_TOKEN_SECRET_NAME,
-        )
-        .map_err(|_| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "secret_error",
-                "failed to clear override Cloudflare API token",
-            )
-        })?;
-    }
-    if body.clear_global_api_token {
-        secrets::delete_secret(
-            db.conn(),
-            SecretOwnerType::Tunnel,
-            CF_GLOBAL_SECRET_OWNER_ID,
-            CF_API_TOKEN_SECRET_NAME,
-        )
-        .map_err(|_| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "secret_error",
-                "failed to clear global Cloudflare API token",
-            )
-        })?;
-    }
-
-    if let Some(ref raw_tok) = new_token {
-        let kv = secrets::current_key_version(db.conn()).map_err(|_| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "secret_error",
-                "failed to read current key_version",
-            )
-        })?;
-        let (target_owner_type, target_owner_id) = if body.save_token_as_global {
-            (SecretOwnerType::Tunnel, CF_GLOBAL_SECRET_OWNER_ID)
-        } else {
-            (secret_owner_type, owner_id)
-        };
-        secrets::put_secret(
-            db.conn(),
-            &state.runtime.master_key.key,
-            kv,
-            target_owner_type,
-            target_owner_id,
-            CF_API_TOKEN_SECRET_NAME,
-            raw_tok.as_bytes(),
+            "user",
+            Some(&uid),
+            "tunnel.cloudflare_remote.update",
+            Some(owner_type),
+            Some(owner_id),
             now,
-        )
-        .map_err(|_| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "secret_error",
-                "failed to store encrypted Cloudflare API token",
-            )
-        })?;
+        );
+        Ok(())
+    })();
+    if workspace_tunnel_updated {
+        state.runtime.invalidate_workspace_meta(owner_id);
     }
-
-    let uid = user_id.to_string();
-    audit_conn_target(
-        &state.control.logger,
-        db.conn(),
-        "user",
-        Some(&uid),
-        "tunnel.cloudflare_remote.update",
-        Some(owner_type),
-        Some(owner_id),
-        now,
-    );
-    Ok(())
+    db_res
 }
 
 fn validate_ready_for_sync(
