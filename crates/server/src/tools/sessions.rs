@@ -1,10 +1,161 @@
 //! Session identity, manifest, environment report, and reputation tool handlers (`session.*`).
 
+use std::collections::HashMap;
+
 use serde_json::{Value, json};
 
 use mcp_studio_core::queue::ToolFailure;
+use mcp_studio_core::resources::PressureLevel;
 
 use super::{ToolDispatchCtx, ToolRuntime};
+
+/// Minimum interval before refreshing an unchanged active session row in SQLite (`T-PERF.1.3`).
+pub const SESSION_TOUCH_THROTTLE_MS: i64 = 30_000;
+
+/// Maximum entries kept in [`SessionTouchCache`] before LRU eviction.
+pub const MAX_SESSION_TOUCH_ENTRIES: usize = 2_048;
+
+/// Parameters describing a session touch for [`SessionTouchCache`].
+pub struct SessionTouchParams<'a> {
+    pub workspace_id: &'a str,
+    pub session_key: &'a str,
+    pub session_source: &'a str,
+    pub agent_id: Option<&'a str>,
+    pub protocol_version: &'a str,
+    pub idle_ttl_ms: i64,
+}
+
+struct SessionTouchEntry {
+    session_source: String,
+    agent_id: Option<String>,
+    protocol_version: String,
+    idle_ttl_ms: i64,
+    last_flushed_ms: i64,
+    expires_at_ms: i64,
+    last_access_seq: u64,
+}
+
+/// Bounded in-memory throttle cache for `touch_or_upsert_session_light` (`T-PERF.1.3`).
+///
+/// Entries are only inserted after SQLite writes succeed, and any metadata change,
+/// clock regression, or remaining TTL below 50% of `idle_ttl_ms` forces an immediate flush.
+pub struct SessionTouchCache {
+    entries: HashMap<(String, String), SessionTouchEntry>,
+    max_entries: usize,
+    access_seq: u64,
+}
+
+impl Default for SessionTouchCache {
+    fn default() -> Self {
+        Self::with_capacity(MAX_SESSION_TOUCH_ENTRIES)
+    }
+}
+
+impl SessionTouchCache {
+    pub fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_entries: max_entries.max(1),
+            access_seq: 0,
+        }
+    }
+
+    pub fn should_skip(&mut self, p: &SessionTouchParams<'_>, now: i64) -> bool {
+        let key = (p.workspace_id.to_string(), p.session_key.to_string());
+        let Some(entry) = self.entries.get_mut(&key) else {
+            return false;
+        };
+        if now < entry.last_flushed_ms
+            || now.saturating_sub(entry.last_flushed_ms) >= SESSION_TOUCH_THROTTLE_MS
+            || entry.expires_at_ms <= now
+            || entry.expires_at_ms.saturating_sub(now) < p.idle_ttl_ms.max(1) / 2
+            || entry.session_source != p.session_source
+            || entry.protocol_version != p.protocol_version
+            || entry.idle_ttl_ms != p.idle_ttl_ms
+            || entry.agent_id.as_deref() != p.agent_id
+        {
+            return false;
+        }
+        self.access_seq = self.access_seq.wrapping_add(1);
+        entry.last_access_seq = self.access_seq;
+        true
+    }
+
+    pub fn record_flushed(&mut self, p: &SessionTouchParams<'_>, now: i64) {
+        let key = (p.workspace_id.to_string(), p.session_key.to_string());
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.max_entries {
+            self.entries.retain(|_, v| v.expires_at_ms > now);
+            while self.entries.len() >= self.max_entries {
+                let oldest = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_access_seq)
+                    .map(|(k, _)| k.clone());
+                if let Some(evict_key) = oldest {
+                    self.entries.remove(&evict_key);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.access_seq = self.access_seq.wrapping_add(1);
+        self.entries.insert(
+            key,
+            SessionTouchEntry {
+                session_source: p.session_source.to_string(),
+                agent_id: p.agent_id.map(str::to_string),
+                protocol_version: p.protocol_version.to_string(),
+                idle_ttl_ms: p.idle_ttl_ms,
+                last_flushed_ms: now,
+                expires_at_ms: now.saturating_add(p.idle_ttl_ms.max(1)),
+                last_access_seq: self.access_seq,
+            },
+        );
+    }
+
+    /// Cooperatively shrink the cache under memory pressure (`D48`).
+    pub fn reclaim(&mut self, level: PressureLevel, now: i64, allow_shrink: bool) -> usize {
+        if level == PressureLevel::Normal {
+            return 0;
+        }
+        let before = self.entries.len();
+        if level == PressureLevel::Critical {
+            self.entries.clear();
+            if allow_shrink && before > 0 {
+                self.entries.shrink_to_fit();
+            }
+            return before;
+        }
+        self.entries.retain(|_, v| v.expires_at_ms > now);
+        let cap = match level {
+            PressureLevel::Tight => (self.max_entries / 2).max(1),
+            PressureLevel::Contention => (self.max_entries / 4).max(1),
+            PressureLevel::Normal | PressureLevel::Critical => self.max_entries,
+        };
+        while self.entries.len() > cap {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_access_seq)
+                .map(|(k, _)| k.clone());
+            if let Some(evict_key) = oldest {
+                self.entries.remove(&evict_key);
+            } else {
+                break;
+            }
+        }
+        let removed = before.saturating_sub(self.entries.len());
+        if allow_shrink && removed > 0 {
+            self.entries.shrink_to_fit();
+        }
+        removed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
 
 impl ToolRuntime {
     pub(super) fn dispatch_session_tool(
@@ -421,5 +572,84 @@ impl ToolRuntime {
                 format!("tool '{other}' is not registered"),
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t_perf_1_3_session_touch_cache_throttles_flushes_and_reclaims() {
+        let mut cache = SessionTouchCache::with_capacity(2);
+        let p = SessionTouchParams {
+            workspace_id: "ws-1",
+            session_key: "sid-1",
+            session_source: "body_uuid",
+            agent_id: Some("agent-a"),
+            protocol_version: "2025-11-25",
+            idle_ttl_ms: 100_000,
+        };
+        let t0 = 1_000_000i64;
+        assert!(!cache.should_skip(&p, t0));
+        cache.record_flushed(&p, t0);
+
+        // Within 30s, unchanged metadata, >=50% TTL left -> skip SQLite write.
+        assert!(cache.should_skip(&p, t0 + SESSION_TOUCH_THROTTLE_MS - 1));
+        // At 30s boundary -> flush.
+        assert!(!cache.should_skip(&p, t0 + SESSION_TOUCH_THROTTLE_MS));
+        // Clock regression -> flush.
+        assert!(!cache.should_skip(&p, t0 - 1));
+
+        // Agent label change -> flush immediately.
+        let p_agent = SessionTouchParams {
+            agent_id: Some("agent-b"),
+            ..SessionTouchParams {
+                workspace_id: p.workspace_id,
+                session_key: p.session_key,
+                session_source: p.session_source,
+                agent_id: p.agent_id,
+                protocol_version: p.protocol_version,
+                idle_ttl_ms: p.idle_ttl_ms,
+            }
+        };
+        assert!(!cache.should_skip(&p_agent, t0 + 1_000));
+
+        // Remaining TTL below 50% of idle_ttl_ms -> flush even inside 30s window.
+        let p_short = SessionTouchParams {
+            workspace_id: "ws-1",
+            session_key: "sid-short",
+            session_source: "body_uuid",
+            agent_id: Some("agent-a"),
+            protocol_version: "2025-11-25",
+            idle_ttl_ms: 40_000,
+        };
+        cache.record_flushed(&p_short, t0);
+        assert!(cache.should_skip(&p_short, t0 + 20_000));
+        assert!(!cache.should_skip(&p_short, t0 + 20_001));
+
+        // Bounded eviction drops LRU entry when capacity (2) is exceeded.
+        let p3 = SessionTouchParams {
+            workspace_id: "ws-1",
+            session_key: "sid-3",
+            session_source: "body_uuid",
+            agent_id: Some("agent-a"),
+            protocol_version: "2025-11-25",
+            idle_ttl_ms: 100_000,
+        };
+        // Touch sid-1 so sid-short becomes the LRU entry.
+        assert!(cache.should_skip(&p, t0 + 5_000));
+        cache.record_flushed(&p3, t0 + 5_000);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.should_skip(&p, t0 + 6_000));
+        assert!(cache.should_skip(&p3, t0 + 6_000));
+        assert!(!cache.should_skip(&p_short, t0 + 6_000));
+
+        // Pressure reclaim trims proportionally and clears on Critical.
+        assert_eq!(cache.reclaim(PressureLevel::Normal, t0 + 6_000, false), 0);
+        assert_eq!(cache.reclaim(PressureLevel::Tight, t0 + 6_000, false), 1);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.reclaim(PressureLevel::Critical, t0 + 6_000, true), 1);
+        assert_eq!(cache.len(), 0);
     }
 }

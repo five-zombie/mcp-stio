@@ -45,7 +45,7 @@ mod plans;
 mod profile;
 mod readonly;
 mod runtime_config;
-mod sessions;
+pub(crate) mod sessions;
 #[cfg(test)]
 mod tests;
 mod ticket_check;
@@ -119,6 +119,8 @@ pub struct ToolRuntime {
     pub quotas: Mutex<mcp_studio_core::policy::QuotaTracker>,
     /// Per-session runaway loop circuit breaker & rate quota tracker (F34: T-34.1/T-34.2).
     pub session_guard: Mutex<mcp_studio_core::policy::SessionGuardTracker>,
+    /// Bounded throttle cache avoiding redundant `mcp_sessions` writes (`T-PERF.1.3`).
+    pub session_touch_cache: Mutex<sessions::SessionTouchCache>,
     /// Project directories allowed for mutation (T-3.8; deny by default).
     pub trusted_dir_projects: Vec<PathBuf>,
     pub max_contract_mutations: u32,

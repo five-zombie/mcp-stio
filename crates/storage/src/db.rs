@@ -425,6 +425,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "mfa_trusted_devices",
         sql: include_str!("migrations/0082_mfa_trusted_devices.sql"),
     },
+    Migration {
+        version: 83,
+        name: "hot_path_indexes",
+        sql: include_str!("migrations/0083_hot_path_indexes.sql"),
+    },
 ];
 
 pub struct Migration {
@@ -2010,8 +2015,8 @@ mod tests {
         let db_path = dir.join("fresh.db");
         let db = Db::open(&db_path).unwrap();
         let rep = migrate(&db, &db_path, &backup_dir, 100).unwrap();
-        assert_eq!(rep.applied, 82);
-        assert_eq!(rep.to_version, 82);
+        assert_eq!(rep.applied, 83);
+        assert_eq!(rep.to_version, 83);
         assert_eq!(
             db.query_str("SELECT value FROM app_meta WHERE key = 'schema_epoch';")
                 .unwrap()
@@ -2420,6 +2425,52 @@ mod tests {
         assert!(msg.contains(&future_ver.to_string()), "{msg}");
         assert!(msg.contains(&rep.to_version.to_string()), "{msg}");
         assert!(msg.contains("pre-update-*.db"), "{msg}");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn t_perf_1_2_hot_path_indexes_exist_and_are_used_by_planner() {
+        let dir = temp_dir("perf12");
+        let db_path = dir.join("perf12.db");
+        let backup_dir = dir.join("backups");
+        let db = Db::open(&db_path).unwrap();
+        let rep = migrate(&db, &db_path, &backup_dir, 1_796_342_400_000).unwrap();
+        assert_eq!(rep.to_version, MIGRATIONS.len() as u32);
+        assert!(rep.to_version >= 83);
+        seed_dev_workspace(db.conn()).unwrap();
+
+        let explain = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Vec<String> {
+            let mut stmt = db.conn().prepare(sql).unwrap();
+            let rows = stmt.query_map(params, |r| r.get::<_, String>(3)).unwrap();
+            rows.collect::<Result<Vec<_>, _>>().unwrap()
+        };
+
+        let session_count_plan = explain(
+            "EXPLAIN QUERY PLAN
+             SELECT COUNT(*) FROM tickets t
+              WHERE t.workspace_id = ?1
+                AND t.mcp_session_id = ?2
+                AND t.state IN ('claimed','in_progress','pending','unfinished')",
+            &[&"ws-dev-0001", &"550e8400-e29b-41d4-a716-446655440000"],
+        );
+        assert!(
+            session_count_plan
+                .iter()
+                .any(|line| line.contains("idx_tickets_ws_session_state")),
+            "expected idx_tickets_ws_session_state in query plan: {session_count_plan:?}"
+        );
+
+        let pending_scan_plan = explain(
+            "EXPLAIN QUERY PLAN SELECT workspace_id, id FROM tickets WHERE state = 'pending'",
+            &[],
+        );
+        assert!(
+            pending_scan_plan
+                .iter()
+                .any(|line| line.contains("idx_tickets_pending_ws")),
+            "expected idx_tickets_pending_ws in query plan: {pending_scan_plan:?}"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

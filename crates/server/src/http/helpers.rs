@@ -128,57 +128,55 @@ pub(super) fn resolve_and_maintain_single_session(
     Ok((res.session_key, res.newly_issued))
 }
 
+/// Refresh a body-UUID session via lightweight upsert + bounded in-memory throttling (`T-PERF.1.1`, `T-PERF.1.3`).
+///
+/// Idle session expiry is handled periodically by the 5s background janitor loop rather than
+/// on every HTTP request; read paths enforce `expires_at > now` fail-closed during that window.
 pub(super) fn maintain_body_uuid_session(
     state: &AppState,
     workspace_id: &str,
     session_id: &str,
     agent_label: &str,
     now: i64,
+    force_flush: bool,
 ) {
-    let reopened = {
+    let touch_params = crate::tools::sessions::SessionTouchParams {
+        workspace_id,
+        session_key: session_id,
+        session_source: mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+        agent_id: Some(agent_label),
+        protocol_version: mcp::PROTOCOL_VERSION,
+        idle_ttl_ms: mcp_studio_storage::mcp_sessions::BODY_UUID_SESSION_IDLE_MS,
+    };
+    if !force_flush {
+        let mut cache = mcp_studio_core::lock(&state.runtime.session_touch_cache);
+        if cache.should_skip(&touch_params, now) {
+            return;
+        }
+    }
+    let write_res = {
         let conn = crate::timing::lock_db_timed(&state.runtime.db);
-        let reopened =
-            match mcp_studio_storage::mcp_sessions::expire_idle_sessions(conn.conn(), now) {
-                Ok((_, pairs)) => pairs,
-                Err(e) => {
-                    state.control.logger.warn(
-                        "expire_idle_sessions failed",
-                        &[crate::logging::field("error", &e.to_string())],
-                    );
-                    Vec::new()
-                }
-            };
-        if let Err(e) = mcp_studio_storage::mcp_sessions::upsert_session(
+        mcp_studio_storage::mcp_sessions::touch_or_upsert_session_light(
             conn.conn(),
-            workspace_id,
-            session_id,
-            mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
-            Some(agent_label),
-            mcp::PROTOCOL_VERSION,
-            mcp_studio_storage::mcp_sessions::BODY_UUID_SESSION_IDLE_MS,
+            touch_params.workspace_id,
+            touch_params.session_key,
+            touch_params.session_source,
+            touch_params.agent_id,
+            touch_params.protocol_version,
+            touch_params.idle_ttl_ms,
             now,
-        ) {
+        )
+    };
+    match write_res {
+        Ok(()) => {
+            let mut cache = mcp_studio_core::lock(&state.runtime.session_touch_cache);
+            cache.record_flushed(&touch_params, now);
+        }
+        Err(e) => {
             state.control.logger.warn(
-                "upsert_session failed",
+                "touch_or_upsert_session_light failed",
                 &[crate::logging::field("error", &e.to_string())],
             );
-        }
-        reopened
-    };
-    if !reopened.is_empty() {
-        let mut ve = mcp_studio_core::lock(&state.runtime.virtual_editor);
-        for (ws_id, tid) in reopened {
-            // Best-effort buffer discard when an idle session expires and its ticket reopens.
-            if let Err(e) = ve.discard_buffer(&ws_id, &tid) {
-                state.control.logger.warn(
-                    "failed to discard virtual buffer on session expiry",
-                    &[
-                        crate::logging::field("workspace_id", &ws_id),
-                        crate::logging::field("ticket_id", &tid),
-                        crate::logging::field("error", &e),
-                    ],
-                );
-            }
         }
     }
 }

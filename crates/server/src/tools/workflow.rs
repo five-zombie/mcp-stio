@@ -230,9 +230,11 @@ impl ToolRuntime {
                 let tid = row.map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
                 blocked_by_dep.insert(tid);
             }
+            let check_now = super::now_ms();
             let sess_rec = match session_id {
                 Some(sid) => {
                     mcp_studio_storage::mcp_sessions::get_session(conn.conn(), workspace_id, sid)
+                        .map(|opt| opt.filter(|s| s.expires_at > check_now))
                         .map_err(|e| {
                             self.metrics
                                 .persist_errors
@@ -296,7 +298,6 @@ impl ToolRuntime {
                 None => std::collections::BTreeSet::new(),
             };
             let rep_policy = cap_policy.reputation_policy();
-            let check_now = super::now_ms();
             let mut probe_statuses = std::collections::HashMap::new();
             for t in &tickets {
                 if t.state == "open" && t.require_probe {

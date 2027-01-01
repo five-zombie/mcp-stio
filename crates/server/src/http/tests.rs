@@ -7143,3 +7143,126 @@ async fn f46_web_tools_e2e_trace_one_mib_image_and_memory_pressure() {
     server_handle.join().expect("mock server thread finished");
     mcp_studio_core::remove_temp_dir(&proj_dir);
 }
+
+#[tokio::test]
+async fn t_perf_1_1_and_1_3_maintain_throttles_skips_inline_expire_and_workflow_filters_expired() {
+    let (state, _tok) = bearer_state(&["tickets:read", "tools:read"]);
+    state.runtime.start_queue();
+    let ws_id = auth::default_workspace();
+    let exp_sid = "11111111-2222-4333-8444-555555555555";
+    let act_sid = "22222222-2222-4333-8444-555555555555";
+    let now = now_ms();
+
+    // Seed an active delegated session that we will expire without running janitor.
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        mcp_studio_storage::mcp_sessions::upsert_session(
+            conn.conn(),
+            ws_id,
+            exp_sid,
+            mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+            Some("exp-agent"),
+            mcp::PROTOCOL_VERSION,
+            mcp_studio_storage::mcp_sessions::BODY_UUID_SESSION_IDLE_MS,
+            now,
+        )
+        .unwrap();
+        mcp_studio_storage::mcp_sessions::set_ticket_create_delegate(
+            conn.conn(),
+            ws_id,
+            exp_sid,
+            true,
+            "user",
+            Some("operator"),
+            now,
+        )
+        .unwrap()
+        .unwrap();
+        mcp_studio_storage::mcp_sessions::set_knowledge_write_delegate(
+            conn.conn(),
+            ws_id,
+            exp_sid,
+            true,
+            "user",
+            Some("operator"),
+            now,
+        )
+        .unwrap()
+        .unwrap();
+        conn.conn()
+            .execute(
+                "UPDATE mcp_sessions SET expires_at = ?1 WHERE workspace_id = ?2 AND session_key = ?3",
+                params![now - 1_000, ws_id, exp_sid],
+            )
+            .unwrap();
+    }
+
+    // 1. maintain_body_uuid_session flushes the new active session, does NOT expire `exp_sid`.
+    maintain_body_uuid_session(&state, ws_id, act_sid, "act-agent", now, true);
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        assert!(
+            mcp_studio_storage::mcp_sessions::get_session(conn.conn(), ws_id, exp_sid)
+                .unwrap()
+                .is_some(),
+            "expire_idle_sessions must run in janitor, not inline in maintain_body_uuid_session"
+        );
+        let act = mcp_studio_storage::mcp_sessions::get_session(conn.conn(), ws_id, act_sid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(act.last_seen, now);
+    }
+
+    // 2. Repeated non-forced refresh within 30s is throttled; at +30s it flushes to SQLite.
+    maintain_body_uuid_session(&state, ws_id, act_sid, "act-agent", now + 10_000, false);
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let act = mcp_studio_storage::mcp_sessions::get_session(conn.conn(), ws_id, act_sid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(act.last_seen, now);
+    }
+    maintain_body_uuid_session(
+        &state,
+        ws_id,
+        act_sid,
+        "act-agent",
+        now + crate::tools::sessions::SESSION_TOUCH_THROTTLE_MS,
+        false,
+    );
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let act = mcp_studio_storage::mcp_sessions::get_session(conn.conn(), ws_id, act_sid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            act.last_seen,
+            now + crate::tools::sessions::SESSION_TOUCH_THROTTLE_MS
+        );
+    }
+
+    // 3. Even before janitor runs, workflow.status fails closed on the expired session.
+    let wf = state
+        .runtime
+        .call_in_workspace_with_session(
+            ws_id,
+            "exp-agent",
+            Some(exp_sid),
+            &serde_json::json!({ "name": "workflow.status", "arguments": {} }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wf["session_role"]["role"], "worker");
+    assert_eq!(wf["session_role"]["can_manage_tickets"], false);
+    assert_eq!(wf["session_role"]["can_write_knowledge"], false);
+
+    // 4. Janitor tick evicts the expired session cleanly.
+    let (released, _deleted) = state.runtime.run_janitor_tick(now + 1_000).unwrap();
+    let _ = released;
+    let conn = mcp_studio_core::lock(&state.runtime.db);
+    assert!(
+        mcp_studio_storage::mcp_sessions::get_session(conn.conn(), ws_id, exp_sid)
+            .unwrap()
+            .is_none()
+    );
+}

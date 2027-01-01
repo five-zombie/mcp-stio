@@ -70,6 +70,7 @@ impl ToolRuntime {
             job_command_policies: Mutex::new(HashMap::new()),
             quotas: Mutex::new(mcp_studio_core::policy::QuotaTracker::default()),
             session_guard: Mutex::new(mcp_studio_core::policy::SessionGuardTracker::default()),
+            session_touch_cache: Mutex::new(super::sessions::SessionTouchCache::default()),
             trusted_dir_projects,
             max_contract_mutations: 2,
             lease_ms: 30 * 60 * 1000,
@@ -172,6 +173,11 @@ impl ToolRuntime {
         // Stage 1: L1 non-critical in-memory caches.
         let jwks_evicted = crate::auth::reclaim_jwks_cache(cache_level, now, allow_heavy);
         freed_bytes = freed_bytes.saturating_add((jwks_evicted as u64).saturating_mul(2_048));
+        let touch_evicted = {
+            let mut cache = mcp_studio_core::lock(&self.session_touch_cache);
+            cache.reclaim(cache_level, now, allow_heavy)
+        };
+        freed_bytes = freed_bytes.saturating_add((touch_evicted as u64).saturating_mul(256));
         let srp_freed = {
             let mut cache = mcp_studio_core::lock(&self.srp_cache);
             cache.reclaim(cache_level, allow_heavy)

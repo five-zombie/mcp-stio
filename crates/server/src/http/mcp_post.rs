@@ -332,6 +332,7 @@ pub(super) async fn mcp_post_for(
                         uuid,
                         &agent_label,
                         now,
+                        false,
                     );
                 }
                 None
@@ -470,6 +471,7 @@ pub(super) async fn mcp_post_for(
                         uuid,
                         &agent_label,
                         now,
+                        false,
                     );
                 }
                 BodySessionId::Missing | BodySessionId::Null => {
@@ -1236,6 +1238,7 @@ pub(super) async fn mcp_post_for(
                         .unwrap_or_else(|| format!("session:{sid}"));
                     (sid, aid)
                 } else {
+                    let force_flush = resolved_existing_sid.is_none();
                     let (sid, newly_claimed) = match resolved_existing_sid {
                         Some(sid) => (sid, false),
                         None => {
@@ -1259,7 +1262,14 @@ pub(super) async fn mcp_post_for(
                     let aid = req_agent_id_header
                         .clone()
                         .unwrap_or_else(|| format!("session:{sid}"));
-                    maintain_body_uuid_session(&state, &principal.workspace_id, &sid, &aid, now);
+                    maintain_body_uuid_session(
+                        &state,
+                        &principal.workspace_id,
+                        &sid,
+                        &aid,
+                        now,
+                        force_flush,
+                    );
                     if newly_claimed {
                         state.control.publish_event(
                             "workspace.session_updated",

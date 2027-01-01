@@ -129,9 +129,9 @@ pub fn hash_session_id(workspace_id: &str, session_key: &str) -> Vec<u8> {
     h.finalize().to_vec()
 }
 
-/// Record or refresh an MCP session in `mcp_sessions`, preserving any existing `alias`.
+/// Insert or refresh an MCP session row without reloading delegations or active ticket counts (`T-PERF.1.3`).
 #[allow(clippy::too_many_arguments)] // maps 1:1 to mcp_sessions columns
-pub fn upsert_session(
+pub fn touch_or_upsert_session_light(
     conn: &Connection,
     workspace_id: &str,
     session_key: &str,
@@ -140,7 +140,7 @@ pub fn upsert_session(
     protocol_version: &str,
     idle_ttl_ms: i64,
     now: i64,
-) -> Result<McpSessionRecord, DbError> {
+) -> Result<(), DbError> {
     let id_hash = hash_session_id(workspace_id, session_key);
     let expires_at = now.saturating_add(idle_ttl_ms.max(1));
     conn.execute(
@@ -169,6 +169,31 @@ pub fn upsert_session(
         ],
     )
     .map_err(db_err)?;
+    Ok(())
+}
+
+/// Record or refresh an MCP session in `mcp_sessions`, preserving any existing `alias`.
+#[allow(clippy::too_many_arguments)] // maps 1:1 to mcp_sessions columns
+pub fn upsert_session(
+    conn: &Connection,
+    workspace_id: &str,
+    session_key: &str,
+    session_source: &str,
+    agent_id: Option<&str>,
+    protocol_version: &str,
+    idle_ttl_ms: i64,
+    now: i64,
+) -> Result<McpSessionRecord, DbError> {
+    touch_or_upsert_session_light(
+        conn,
+        workspace_id,
+        session_key,
+        session_source,
+        agent_id,
+        protocol_version,
+        idle_ttl_ms,
+        now,
+    )?;
 
     get_session(conn, workspace_id, session_key)?
         .ok_or_else(|| DbError::Sql("failed to reload upserted mcp_session".to_string()))
@@ -593,6 +618,24 @@ pub fn expire_idle_sessions(
     conn: &Connection,
     now: i64,
 ) -> Result<(u32, Vec<(String, String)>), TicketError> {
+    // Skip acquiring a SQLite write lock when nothing in any expiry table is due (T-PERF.1.1).
+    let has_expired: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM mcp_sessions WHERE expires_at <= ?1)
+                 OR EXISTS(SELECT 1 FROM oauth_single_session_grants WHERE expires_at <= ?1)
+                 OR EXISTS(
+                     SELECT 1 FROM oauth_remembered_consents
+                      WHERE session_expires_at IS NOT NULL AND session_expires_at <= ?1
+                 )",
+            params![now],
+            |r| r.get::<_, i64>(0),
+        )
+        .map_err(|e| TicketError::Db(db_err(e)))?
+        != 0;
+    if !has_expired {
+        return Ok((0, Vec::new()));
+    }
+
     conn.execute_batch("BEGIN IMMEDIATE;")
         .map_err(|e| TicketError::Db(db_err(e)))?;
     let result = (|| {
@@ -2005,6 +2048,155 @@ mod tests {
             Err(DbError::Sql(_))
         ));
         assert!(matches!(alias_map(c, "ws-dev-0001"), Err(DbError::Sql(_))));
+        assert!(matches!(
+            expire_idle_sessions(c, 1_000),
+            Err(TicketError::Db(DbError::Sql(_)))
+        ));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn t_perf_1_1_expire_idle_sessions_precheck_cleans_grants_and_remembered_consents() {
+        let (dir, db) = test_db();
+        let c = db.conn();
+        let t0 = 100_000i64;
+
+        // Nothing expired yet -> fast read pre-check returns cleanly without error.
+        assert_eq!(expire_idle_sessions(c, t0).unwrap(), (0, Vec::new()));
+
+        c.execute(
+            "INSERT INTO users (id, username, display_name, password_hash, created_at, updated_at) VALUES (1, 'admin', 'Admin', 'hash', 1, 1)",
+            [],
+        )
+        .unwrap();
+
+        // Seed only an expired single-session grant (no expired mcp_sessions row).
+        c.execute(
+            "INSERT INTO oauth_single_session_grants (
+                 target_kind, target_id, grant_subject, client_id, session_key,
+                 created_at, last_refreshed_at, last_seen, expires_at
+             ) VALUES ('proxy', 'px-1', 'user:1:c1', 'c1', 'sid-exp', 100, 100, 100, ?1)",
+            params![t0],
+        )
+        .unwrap();
+        let (expired_sessions, reopened) = expire_idle_sessions(c, t0).unwrap();
+        assert_eq!(expired_sessions, 0);
+        assert!(reopened.is_empty());
+        let grant_count: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM oauth_single_session_grants",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(grant_count, 0);
+
+        // Seed only a remembered consent with an expired pinned session.
+        crate::auth::upsert_remembered_consent(
+            c,
+            &crate::auth::UpsertRememberedConsent {
+                target_kind: "workspace",
+                target_id: DEFAULT_WORKSPACE,
+                user_id: 1,
+                client_id: "c-pin",
+                redirect_uri: "https://client.example/cb",
+                resource: "https://mcp.example/mcp",
+                scopes: &["tools:read".to_string()],
+                single_session: true,
+                now: t0,
+            },
+        )
+        .unwrap();
+        sync_remembered_consent_pin(
+            c,
+            "workspace",
+            DEFAULT_WORKSPACE,
+            "c-pin",
+            "sid-pin-exp",
+            t0,
+            t0 + 10,
+        )
+        .unwrap();
+        assert_eq!(expire_idle_sessions(c, t0 + 9).unwrap(), (0, Vec::new()));
+        let rem_before = crate::auth::find_remembered_consent(
+            c,
+            "workspace",
+            DEFAULT_WORKSPACE,
+            "c-pin",
+            "https://client.example/cb",
+            "https://mcp.example/mcp",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(rem_before.pinned_session_id.as_deref(), Some("sid-pin-exp"));
+
+        assert_eq!(expire_idle_sessions(c, t0 + 10).unwrap(), (0, Vec::new()));
+        let rem_after = crate::auth::find_remembered_consent(
+            c,
+            "workspace",
+            DEFAULT_WORKSPACE,
+            "c-pin",
+            "https://client.example/cb",
+            "https://mcp.example/mcp",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(rem_after.pinned_session_id.is_none());
+        assert!(rem_after.session_expires_at.is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn t_perf_1_3_touch_or_upsert_session_light_preserves_alias_and_agent_id() {
+        let (dir, db) = test_db();
+        let c = db.conn();
+        let sid = "990e8400-e29b-41d4-a716-446655440000";
+        let t0 = 50_000i64;
+
+        touch_or_upsert_session_light(
+            c,
+            DEFAULT_WORKSPACE,
+            sid,
+            SOURCE_BODY_UUID,
+            Some("worker-alpha"),
+            "2025-11-25",
+            BODY_UUID_SESSION_IDLE_MS,
+            t0,
+        )
+        .unwrap();
+        set_alias(
+            c,
+            DEFAULT_WORKSPACE,
+            sid,
+            "Builder",
+            "oauth",
+            Some("worker-alpha"),
+            t0 + 10,
+        )
+        .unwrap()
+        .unwrap();
+
+        // Refreshing with agent_id = None preserves existing agent_id, alias, and created_at.
+        touch_or_upsert_session_light(
+            c,
+            DEFAULT_WORKSPACE,
+            sid,
+            SOURCE_BODY_UUID,
+            None,
+            "2025-11-25",
+            BODY_UUID_SESSION_IDLE_MS,
+            t0 + 40_000,
+        )
+        .unwrap();
+
+        let rec = get_session(c, DEFAULT_WORKSPACE, sid).unwrap().unwrap();
+        assert_eq!(rec.alias, "Builder");
+        assert_eq!(rec.agent_id.as_deref(), Some("worker-alpha"));
+        assert_eq!(rec.created_at, t0);
+        assert_eq!(rec.last_seen, t0 + 40_000);
+        assert_eq!(rec.expires_at, t0 + 40_000 + BODY_UUID_SESSION_IDLE_MS);
 
         std::fs::remove_dir_all(&dir).ok();
     }
