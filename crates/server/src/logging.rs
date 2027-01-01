@@ -8,7 +8,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -80,6 +80,15 @@ const MAX_OPEN_WS_LOG_HANDLES: usize = 32;
 
 /// Default bounded wait when flushing queued logs to stderr/disk.
 const LOG_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Bounded queue depth for asynchronous HTTP trace materialization and SSE broadcast (`T-PERF.2.1`).
+const TRACE_CHANNEL_CAPACITY: usize = 64;
+
+/// Maximum raw captured payload bytes buffered across queued async trace jobs (`T-PERF.2.1`).
+const TRACE_QUEUE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// Default bounded wait when flushing queued HTTP trace jobs on shutdown (`T-PERF.2.1`).
+const TRACE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Maximum captured HTTP request/response traces retained per workspace.
 /// Any request beyond this cap automatically evicts the oldest entry.
@@ -157,14 +166,183 @@ impl StoredTrace {
     }
 }
 
-/// Thread-safe per-workspace HTTP trace ring buffer (max 20 newest per workspace).
-/// Supports deferred materialization so JSON parsing, redaction, and pretty-printing
-/// are skipped on the hot path whenever no SSE listener is attached and dropped for
-/// evicted entries that are never inspected.
+type TraceReadyHook = Box<dyn FnOnce(&HttpTraceEntry) + Send>;
+
+struct TraceAsyncJob {
+    workspace_id: String,
+    approx_bytes: usize,
+    build: TraceBuilder,
+    on_ready: Option<TraceReadyHook>,
+}
+
+enum TraceCmd {
+    Build(TraceAsyncJob),
+    Flush(SyncSender<()>),
+}
+
 #[derive(Default)]
+struct TraceQueueState {
+    pending: VecDeque<TraceCmd>,
+    pending_jobs: usize,
+    pending_bytes: usize,
+    in_flight_workspace: Option<String>,
+    in_flight_cancelled: bool,
+    closed: bool,
+}
+
+/// Shared state for `HttpTraceStore` and its lazy background worker thread.
+/// Lock order invariant: always acquire `by_workspace` before `queue` when both are needed;
+/// never hold `HttpTraceStore::worker` while acquiring either lock.
+struct TraceWorkerInner {
+    by_workspace: Mutex<HashMap<String, VecDeque<StoredTrace>>>,
+    queue: Mutex<TraceQueueState>,
+    cv: Condvar,
+    dropped_traces: AtomicU64,
+}
+
+impl Default for TraceWorkerInner {
+    fn default() -> Self {
+        Self {
+            by_workspace: Mutex::new(HashMap::new()),
+            queue: Mutex::new(TraceQueueState::default()),
+            cv: Condvar::new(),
+            dropped_traces: AtomicU64::new(0),
+        }
+    }
+}
+
+struct TraceWorkerExitGuard {
+    inner: Arc<TraceWorkerInner>,
+}
+
+impl Drop for TraceWorkerExitGuard {
+    fn drop(&mut self) {
+        let mut q = mcp_studio_core::lock(&self.inner.queue);
+        q.closed = true;
+        q.in_flight_workspace = None;
+        q.in_flight_cancelled = false;
+        self.inner.cv.notify_all();
+    }
+}
+
+fn push_ready_trace(map: &mut HashMap<String, VecDeque<StoredTrace>>, entry: HttpTraceEntry) {
+    let ring = map
+        .entry(entry.workspace_id.clone())
+        .or_insert_with(|| VecDeque::with_capacity(MAX_WORKSPACE_REQUEST_TRACES));
+    while ring.len() >= MAX_WORKSPACE_REQUEST_TRACES {
+        ring.pop_front();
+    }
+    ring.push_back(StoredTrace::Ready(Box::new(entry)));
+}
+
+fn run_trace_worker_loop(inner: Arc<TraceWorkerInner>) {
+    let _exit_guard = TraceWorkerExitGuard {
+        inner: Arc::clone(&inner),
+    };
+    loop {
+        let cmd = {
+            let mut q = mcp_studio_core::lock(&inner.queue);
+            loop {
+                if let Some(cmd) = q.pending.pop_front() {
+                    if let TraceCmd::Build(ref job) = cmd {
+                        q.pending_jobs = q.pending_jobs.saturating_sub(1);
+                        q.pending_bytes = q.pending_bytes.saturating_sub(job.approx_bytes);
+                        q.in_flight_workspace = Some(job.workspace_id.clone());
+                        q.in_flight_cancelled = false;
+                    }
+                    break Some(cmd);
+                }
+                if q.closed {
+                    break None;
+                }
+                q = match inner.cv.wait(q) {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+            }
+        };
+
+        let Some(cmd) = cmd else {
+            break;
+        };
+
+        match cmd {
+            TraceCmd::Build(job) => {
+                let entry = (job.build)();
+                let cancelled = {
+                    let mut map = mcp_studio_core::lock(&inner.by_workspace);
+                    let mut q = mcp_studio_core::lock(&inner.queue);
+                    let was_cancelled = std::mem::take(&mut q.in_flight_cancelled);
+                    q.in_flight_workspace = None;
+                    drop(q);
+                    if !was_cancelled {
+                        push_ready_trace(&mut map, entry.clone());
+                    }
+                    was_cancelled
+                };
+                if !cancelled && let Some(on_ready) = job.on_ready {
+                    on_ready(&entry);
+                }
+            }
+            TraceCmd::Flush(ack) => {
+                if ack.send(()).is_err() {
+                    /* caller stopped waiting before trace flush completed */
+                }
+            }
+        }
+    }
+}
+
+fn spawn_trace_worker(inner: Arc<TraceWorkerInner>) -> Option<JoinHandle<()>> {
+    match std::thread::Builder::new()
+        .name("mcp-trace-writer".to_string())
+        .spawn(move || run_trace_worker_loop(inner))
+    {
+        Ok(join) => Some(join),
+        Err(e) => {
+            eprintln!("warning: failed to spawn async trace worker thread: {e}");
+            None
+        }
+    }
+}
+
+/// Thread-safe per-workspace HTTP trace ring buffer (max 20 newest per workspace).
+/// Supports deferred materialization when no SSE listener is attached and a bounded
+/// background worker thread (`T-PERF.2.1`) for JSON parsing, redaction, and SSE
+/// broadcast when live dashboard subscribers are connected.
 pub struct HttpTraceStore {
     next_id: AtomicU64,
-    by_workspace: Mutex<HashMap<String, VecDeque<StoredTrace>>>,
+    inner: Arc<TraceWorkerInner>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Default for HttpTraceStore {
+    fn default() -> Self {
+        Self {
+            next_id: AtomicU64::new(0),
+            inner: Arc::new(TraceWorkerInner::default()),
+            worker: Mutex::new(None),
+        }
+    }
+}
+
+impl Drop for HttpTraceStore {
+    fn drop(&mut self) {
+        {
+            let mut q = mcp_studio_core::lock(&self.inner.queue);
+            q.closed = true;
+            self.inner.cv.notify_all();
+        }
+        let join = {
+            let mut guard = mcp_studio_core::lock(&self.worker);
+            guard.take()
+        };
+        if let Some(h) = join
+            && h.join().is_err()
+        {
+            eprintln!("warning: async trace worker thread panicked during shutdown");
+        }
+    }
 }
 
 impl HttpTraceStore {
@@ -172,22 +350,22 @@ impl HttpTraceStore {
         self.next_id.fetch_add(1, Ordering::Relaxed) + 1
     }
 
+    /// Total async trace jobs dropped due to queue limits, shutdown, worker unavailability,
+    /// or memory-pressure reclamation (`T-PERF.2.1`).
+    pub fn dropped_traces(&self) -> u64 {
+        self.inner.dropped_traces.load(Ordering::Relaxed)
+    }
+
     pub fn record(&self, entry: HttpTraceEntry) {
-        let mut map = mcp_studio_core::lock(&self.by_workspace);
-        let ring = map
-            .entry(entry.workspace_id.clone())
-            .or_insert_with(|| VecDeque::with_capacity(MAX_WORKSPACE_REQUEST_TRACES));
-        while ring.len() >= MAX_WORKSPACE_REQUEST_TRACES {
-            ring.pop_front();
-        }
-        ring.push_back(StoredTrace::Ready(Box::new(entry)));
+        let mut map = mcp_studio_core::lock(&self.inner.by_workspace);
+        push_ready_trace(&mut map, entry);
     }
 
     pub fn record_deferred<F>(&self, workspace_id: String, build: F)
     where
         F: FnOnce() -> HttpTraceEntry + Send + 'static,
     {
-        let mut map = mcp_studio_core::lock(&self.by_workspace);
+        let mut map = mcp_studio_core::lock(&self.inner.by_workspace);
         let ring = map
             .entry(workspace_id)
             .or_insert_with(|| VecDeque::with_capacity(MAX_WORKSPACE_REQUEST_TRACES));
@@ -197,9 +375,81 @@ impl HttpTraceStore {
         ring.push_back(StoredTrace::Deferred(Box::new(build)));
     }
 
+    /// Enqueue trace formatting, recording, and SSE broadcast on the bounded background worker.
+    /// Returns `false` and increments `dropped_traces` if the queue is closed, unavailable,
+    /// or exceeds `TRACE_CHANNEL_CAPACITY` / `TRACE_QUEUE_MAX_BYTES`.
+    pub fn enqueue_async<B, R>(
+        &self,
+        workspace_id: String,
+        approx_bytes: usize,
+        build: B,
+        on_ready: R,
+    ) -> bool
+    where
+        B: FnOnce() -> HttpTraceEntry + Send + 'static,
+        R: FnOnce(&HttpTraceEntry) + Send + 'static,
+    {
+        let worker_ok = {
+            let mut guard = mcp_studio_core::lock(&self.worker);
+            if guard.is_none() {
+                *guard = spawn_trace_worker(Arc::clone(&self.inner));
+            }
+            guard.is_some()
+        };
+        if !worker_ok {
+            self.inner.dropped_traces.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let mut q = mcp_studio_core::lock(&self.inner.queue);
+        if q.closed
+            || q.pending_jobs >= TRACE_CHANNEL_CAPACITY
+            || q.pending_bytes.saturating_add(approx_bytes) > TRACE_QUEUE_MAX_BYTES
+        {
+            self.inner.dropped_traces.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        q.pending_jobs = q.pending_jobs.saturating_add(1);
+        q.pending_bytes = q.pending_bytes.saturating_add(approx_bytes);
+        q.pending.push_back(TraceCmd::Build(TraceAsyncJob {
+            workspace_id,
+            approx_bytes,
+            build: Box::new(build),
+            on_ready: Some(Box::new(on_ready)),
+        }));
+        self.inner.cv.notify_one();
+        true
+    }
+
+    /// Wait for all currently queued async trace jobs to finish within a bounded timeout.
+    pub fn flush(&self) {
+        self.flush_timeout(TRACE_FLUSH_TIMEOUT);
+    }
+
+    fn flush_timeout(&self, timeout: Duration) {
+        let has_worker = {
+            let guard = mcp_studio_core::lock(&self.worker);
+            guard.is_some()
+        };
+        if !has_worker {
+            return;
+        }
+        let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
+        {
+            let mut q = mcp_studio_core::lock(&self.inner.queue);
+            if q.closed {
+                return;
+            }
+            q.pending.push_back(TraceCmd::Flush(ack_tx));
+            self.inner.cv.notify_one();
+        }
+        if ack_rx.recv_timeout(timeout).is_err() {
+            eprintln!("warning: async trace flush acknowledgment timed out or disconnected");
+        }
+    }
+
     /// Return up to `MAX_WORKSPACE_REQUEST_TRACES` latest traces (newest first).
     pub fn recent(&self, workspace_id: &str) -> Vec<HttpTraceEntry> {
-        let mut map = mcp_studio_core::lock(&self.by_workspace);
+        let mut map = mcp_studio_core::lock(&self.inner.by_workspace);
         map.get_mut(workspace_id)
             .map(|ring| {
                 ring.iter_mut()
@@ -211,15 +461,32 @@ impl HttpTraceStore {
     }
 
     pub fn clear(&self, workspace_id: &str) {
-        let mut map = mcp_studio_core::lock(&self.by_workspace);
+        let mut map = mcp_studio_core::lock(&self.inner.by_workspace);
         map.remove(workspace_id);
+        let mut q = mcp_studio_core::lock(&self.inner.queue);
+        let mut kept = VecDeque::with_capacity(q.pending.len());
+        while let Some(cmd) = q.pending.pop_front() {
+            match cmd {
+                TraceCmd::Build(job) if job.workspace_id == workspace_id => {
+                    q.pending_jobs = q.pending_jobs.saturating_sub(1);
+                    q.pending_bytes = q.pending_bytes.saturating_sub(job.approx_bytes);
+                }
+                other => kept.push_back(other),
+            }
+        }
+        q.pending = kept;
+        if q.in_flight_workspace.as_deref() == Some(workspace_id) {
+            q.in_flight_cancelled = true;
+        }
     }
 
-    /// Cooperatively reclaim buffered HTTP traces under memory pressure (`D48`):
+    /// Cooperatively reclaim buffered HTTP traces and queued async trace jobs under memory
+    /// pressure (`D48` / `T-PERF.2.1`):
     /// - `Normal`: no-op
-    /// - `Tight`: cap each workspace ring to half (`10`), dropping oldest deferred entries first
-    /// - `Contention`: cap each workspace ring to `4`, dropping oldest deferred entries first
-    /// - `Critical`: clear all trace buffers across every workspace
+    /// - `Tight`: cap each workspace ring to half (`10`), dropping oldest deferred entries first,
+    ///   and trim queued async jobs above half of capacity/byte caps
+    /// - `Contention`: cap each workspace ring to `4` and drop all queued unbuilt async jobs
+    /// - `Critical`: clear all trace buffers and queued unbuilt async jobs across every workspace
     pub fn reclaim(
         &self,
         level: mcp_studio_core::resources::PressureLevel,
@@ -229,7 +496,7 @@ impl HttpTraceStore {
         if level == PressureLevel::Normal {
             return 0;
         }
-        let mut map = mcp_studio_core::lock(&self.by_workspace);
+        let mut map = mcp_studio_core::lock(&self.inner.by_workspace);
         let mut removed = 0usize;
         if level == PressureLevel::Critical {
             for ring in map.values() {
@@ -239,36 +506,81 @@ impl HttpTraceStore {
             if allow_shrink && removed > 0 {
                 map.shrink_to_fit();
             }
-            return removed;
+        } else {
+            let target_cap = match level {
+                PressureLevel::Tight => (MAX_WORKSPACE_REQUEST_TRACES / 2).max(1),
+                PressureLevel::Contention => 4,
+                PressureLevel::Normal | PressureLevel::Critical => MAX_WORKSPACE_REQUEST_TRACES,
+            };
+            for ring in map.values_mut() {
+                // Prefer dropping oldest unmaterialized deferred closures first before ready entries.
+                while ring.len() > target_cap {
+                    if let Some(pos) = ring
+                        .iter()
+                        .position(|t| matches!(t, StoredTrace::Deferred(_)))
+                    {
+                        ring.remove(pos);
+                    } else {
+                        ring.pop_front();
+                    }
+                    removed = removed.saturating_add(1);
+                }
+                if allow_shrink {
+                    ring.shrink_to_fit();
+                }
+            }
+            map.retain(|_, ring| !ring.is_empty());
+            if allow_shrink && removed > 0 {
+                map.shrink_to_fit();
+            }
         }
 
-        let target_cap = match level {
-            PressureLevel::Tight => (MAX_WORKSPACE_REQUEST_TRACES / 2).max(1),
-            PressureLevel::Contention => 4,
-            PressureLevel::Normal | PressureLevel::Critical => MAX_WORKSPACE_REQUEST_TRACES,
-        };
-        for ring in map.values_mut() {
-            // Prefer dropping oldest unmaterialized deferred closures first before ready entries.
-            while ring.len() > target_cap {
-                if let Some(pos) = ring
-                    .iter()
-                    .position(|t| matches!(t, StoredTrace::Deferred(_)))
-                {
-                    ring.remove(pos);
-                } else {
-                    ring.pop_front();
+        let mut q = mcp_studio_core::lock(&self.inner.queue);
+        let mut removed_queued = 0usize;
+        match level {
+            PressureLevel::Normal => {}
+            PressureLevel::Tight => {
+                let target_jobs = (TRACE_CHANNEL_CAPACITY / 2).max(1);
+                let target_bytes = (TRACE_QUEUE_MAX_BYTES / 2).max(1);
+                while q.pending_jobs > target_jobs || q.pending_bytes > target_bytes {
+                    let Some(pos) = q
+                        .pending
+                        .iter()
+                        .position(|c| matches!(c, TraceCmd::Build(_)))
+                    else {
+                        break;
+                    };
+                    if let Some(TraceCmd::Build(job)) = q.pending.remove(pos) {
+                        q.pending_jobs = q.pending_jobs.saturating_sub(1);
+                        q.pending_bytes = q.pending_bytes.saturating_sub(job.approx_bytes);
+                        removed_queued = removed_queued.saturating_add(1);
+                    }
                 }
-                removed = removed.saturating_add(1);
             }
-            if allow_shrink {
-                ring.shrink_to_fit();
+            PressureLevel::Contention | PressureLevel::Critical => {
+                let mut kept = VecDeque::new();
+                while let Some(cmd) = q.pending.pop_front() {
+                    match cmd {
+                        TraceCmd::Build(_) => {
+                            removed_queued = removed_queued.saturating_add(1);
+                        }
+                        flush_cmd @ TraceCmd::Flush(_) => kept.push_back(flush_cmd),
+                    }
+                }
+                q.pending = kept;
+                q.pending_jobs = 0;
+                q.pending_bytes = 0;
             }
         }
-        map.retain(|_, ring| !ring.is_empty());
-        if allow_shrink && removed > 0 {
-            map.shrink_to_fit();
+        if allow_shrink && removed_queued > 0 {
+            q.pending.shrink_to_fit();
         }
-        removed
+        if removed_queued > 0 {
+            self.inner
+                .dropped_traces
+                .fetch_add(removed_queued as u64, Ordering::Relaxed);
+        }
+        removed.saturating_add(removed_queued)
     }
 }
 
@@ -1284,5 +1596,264 @@ mod tests {
         assert_eq!(async_logger.dropped_logs(), 0);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t_perf_2_1_async_trace_worker_drops_over_capacity_and_flushes() {
+        use std::sync::atomic::AtomicUsize;
+
+        fn dummy_entry(id: u64, ws: &str, tag: &str) -> HttpTraceEntry {
+            HttpTraceEntry {
+                id,
+                ts: "2027-01-01T00:00:00.000Z".into(),
+                ts_ms: id as i64,
+                workspace_id: ws.into(),
+                method: "POST".into(),
+                path: "/mcp".into(),
+                query: None,
+                rpc_method: Some(tag.into()),
+                status: 200,
+                duration_ms: 1,
+                request_headers: Vec::new(),
+                request_body: "{}".into(),
+                request_body_bytes: 2,
+                request_body_truncated: false,
+                response_headers: Vec::new(),
+                response_body: "{}".into(),
+                response_body_bytes: 2,
+                response_body_truncated: false,
+            }
+        }
+
+        let store = HttpTraceStore::default();
+        let (started_tx, started_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+        let ready_a = Arc::new(AtomicUsize::new(0));
+        let ready_b = Arc::new(AtomicUsize::new(0));
+
+        // 1. Block worker on an in-flight ws-a job so queue saturation and clear() are deterministic.
+        let id0 = store.next_id();
+        let ready_a0 = Arc::clone(&ready_a);
+        assert!(store.enqueue_async(
+            "ws-a".to_string(),
+            512,
+            move || {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                dummy_entry(id0, "ws-a", "inflight")
+            },
+            move |_| {
+                ready_a0.fetch_add(1, Ordering::SeqCst);
+            },
+        ));
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // 2. Fill queue to TRACE_CHANNEL_CAPACITY: 1 for ws-b, rest for ws-a.
+        let id_b = store.next_id();
+        let ready_b1 = Arc::clone(&ready_b);
+        assert!(store.enqueue_async(
+            "ws-b".to_string(),
+            512,
+            move || dummy_entry(id_b, "ws-b", "keep-b"),
+            move |_| {
+                ready_b1.fetch_add(1, Ordering::SeqCst);
+            },
+        ));
+        for _ in 1..TRACE_CHANNEL_CAPACITY {
+            let id_a = store.next_id();
+            let ra = Arc::clone(&ready_a);
+            assert!(store.enqueue_async(
+                "ws-a".to_string(),
+                512,
+                move || dummy_entry(id_a, "ws-a", "queued-a"),
+                move |_| {
+                    ra.fetch_add(1, Ordering::SeqCst);
+                },
+            ));
+        }
+
+        // Next enqueue must drop and bump dropped_traces.
+        assert!(!store.enqueue_async(
+            "ws-a".to_string(),
+            512,
+            || dummy_entry(999, "ws-a", "overflow"),
+            |_| {},
+        ));
+        assert_eq!(store.dropped_traces(), 1);
+
+        // 3. Clearing ws-a cancels both queued and in-flight ws-a jobs without affecting ws-b.
+        store.clear("ws-a");
+
+        // Byte-cap overflow must also drop immediately.
+        assert!(!store.enqueue_async(
+            "ws-b".to_string(),
+            TRACE_QUEUE_MAX_BYTES + 1,
+            || dummy_entry(1000, "ws-b", "too-big"),
+            |_| {},
+        ));
+        assert_eq!(store.dropped_traces(), 2);
+
+        release_tx.send(()).unwrap();
+        store.flush();
+
+        assert!(store.recent("ws-a").is_empty());
+        assert_eq!(ready_a.load(Ordering::SeqCst), 0);
+        let b_entries = store.recent("ws-b");
+        assert_eq!(b_entries.len(), 1);
+        assert_eq!(b_entries[0].rpc_method.as_deref(), Some("keep-b"));
+        assert_eq!(ready_b.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn t_perf_2_1_trace_queue_reclaims_under_pressure() {
+        use mcp_studio_core::resources::PressureLevel;
+
+        let store = HttpTraceStore::default();
+        let (started_tx, started_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+
+        assert!(store.enqueue_async(
+            "ws-hold".to_string(),
+            128,
+            move || {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                HttpTraceEntry {
+                    id: 1,
+                    ts: "2027-01-01T00:00:00.000Z".into(),
+                    ts_ms: 1,
+                    workspace_id: "ws-hold".into(),
+                    method: "POST".into(),
+                    path: "/mcp".into(),
+                    query: None,
+                    rpc_method: Some("hold".into()),
+                    status: 200,
+                    duration_ms: 1,
+                    request_headers: Vec::new(),
+                    request_body: "{}".into(),
+                    request_body_bytes: 2,
+                    request_body_truncated: false,
+                    response_headers: Vec::new(),
+                    response_body: "{}".into(),
+                    response_body_bytes: 2,
+                    response_body_truncated: false,
+                }
+            },
+            |_| {},
+        ));
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        for i in 0..40u64 {
+            assert!(store.enqueue_async(
+                "ws-q".to_string(),
+                1024,
+                move || HttpTraceEntry {
+                    id: i + 2,
+                    ts: "2027-01-01T00:00:00.000Z".into(),
+                    ts_ms: i as i64,
+                    workspace_id: "ws-q".into(),
+                    method: "POST".into(),
+                    path: "/mcp".into(),
+                    query: None,
+                    rpc_method: Some("queued".into()),
+                    status: 200,
+                    duration_ms: 1,
+                    request_headers: Vec::new(),
+                    request_body: "{}".into(),
+                    request_body_bytes: 2,
+                    request_body_truncated: false,
+                    response_headers: Vec::new(),
+                    response_body: "{}".into(),
+                    response_body_bytes: 2,
+                    response_body_truncated: false,
+                },
+                |_| {},
+            ));
+        }
+
+        // Tight caps queued jobs to TRACE_CHANNEL_CAPACITY / 2 (32), dropping 8 oldest.
+        assert_eq!(store.reclaim(PressureLevel::Tight, false), 8);
+        assert_eq!(store.dropped_traces(), 8);
+
+        // Queue a flush sentinel and verify Contention drops all Build jobs while preserving Flush.
+        let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
+        {
+            let mut q = mcp_studio_core::lock(&store.inner.queue);
+            q.pending.push_back(TraceCmd::Flush(ack_tx));
+        }
+        assert_eq!(store.reclaim(PressureLevel::Contention, true), 32);
+        assert_eq!(store.dropped_traces(), 40);
+
+        release_tx.send(()).unwrap();
+        ack_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(store.recent("ws-q").is_empty());
+
+        // Byte-pressure Tight reclaim drops jobs above TRACE_QUEUE_MAX_BYTES / 2 even when job count is small.
+        let (s2_tx, s2_rx) = mpsc::sync_channel::<()>(1);
+        let (r2_tx, r2_rx) = mpsc::sync_channel::<()>(1);
+        assert!(store.enqueue_async(
+            "ws-hold2".to_string(),
+            128,
+            move || {
+                s2_tx.send(()).unwrap();
+                r2_rx.recv().unwrap();
+                HttpTraceEntry {
+                    id: 100,
+                    ts: "2027-01-01T00:00:00.000Z".into(),
+                    ts_ms: 100,
+                    workspace_id: "ws-hold2".into(),
+                    method: "POST".into(),
+                    path: "/mcp".into(),
+                    query: None,
+                    rpc_method: Some("hold2".into()),
+                    status: 200,
+                    duration_ms: 1,
+                    request_headers: Vec::new(),
+                    request_body: "{}".into(),
+                    request_body_bytes: 2,
+                    request_body_truncated: false,
+                    response_headers: Vec::new(),
+                    response_body: "{}".into(),
+                    response_body_bytes: 2,
+                    response_body_truncated: false,
+                }
+            },
+            |_| {},
+        ));
+        s2_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let big_chunk = (TRACE_QUEUE_MAX_BYTES / 2) - 1024;
+        for j in 0..2u64 {
+            assert!(store.enqueue_async(
+                "ws-big".to_string(),
+                big_chunk,
+                move || HttpTraceEntry {
+                    id: 101 + j,
+                    ts: "2027-01-01T00:00:00.000Z".into(),
+                    ts_ms: 101,
+                    workspace_id: "ws-big".into(),
+                    method: "POST".into(),
+                    path: "/mcp".into(),
+                    query: None,
+                    rpc_method: Some("big".into()),
+                    status: 200,
+                    duration_ms: 1,
+                    request_headers: Vec::new(),
+                    request_body: "{}".into(),
+                    request_body_bytes: 2,
+                    request_body_truncated: false,
+                    response_headers: Vec::new(),
+                    response_body: "{}".into(),
+                    response_body_bytes: 2,
+                    response_body_truncated: false,
+                },
+                |_| {},
+            ));
+        }
+        assert_eq!(store.reclaim(PressureLevel::Tight, true), 1);
+        assert_eq!(store.dropped_traces(), 41);
+        r2_tx.send(()).unwrap();
+        store.flush();
+        assert_eq!(store.recent("ws-big").len(), 1);
     }
 }

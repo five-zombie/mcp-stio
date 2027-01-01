@@ -1328,6 +1328,7 @@ async fn t29_5_end_to_end_pressure_cycle_prometheus_and_healthz() {
         "mcp_studio_memory_claim_retries_total ",
         "mcp_studio_memory_claim_rejected_total 1",
         "mcp_studio_logger_dropped_logs_total 0",
+        "mcp_studio_trace_dropped_total 0",
     ] {
         assert!(
             prom_body.contains(expected),

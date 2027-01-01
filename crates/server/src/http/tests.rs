@@ -7266,3 +7266,128 @@ async fn t_perf_1_1_and_1_3_maintain_throttles_skips_inline_expire_and_workflow_
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn t_perf_2_1_single_pass_large_scan_and_async_sse_trace() {
+    // 1. Single-pass <= 128 KiB extracts rpc_method before redacting sensitive keys.
+    let small_body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "buffer.replace",
+            "arguments": {
+                "api_key": "secret-small-key",
+                "access_token": "secret-small-tok",
+                "path": "src/lib.rs"
+            }
+        }
+    })
+    .to_string();
+    let (rpc, preview, cut) =
+        trace::format_request_body_and_rpc("/mcp", small_body.as_bytes(), Some("application/json"));
+    assert_eq!(rpc.as_deref(), Some("tools/call:buffer.replace"));
+    assert!(!cut);
+    assert!(!preview.contains("secret-small-key"));
+    assert!(!preview.contains("secret-small-tok"));
+    assert!(preview.contains("[REDACTED]"));
+
+    // Non-/mcp path still redacts and pretty-prints without extracting rpc_method.
+    let (non_mcp_rpc, non_mcp_preview, _) = trace::format_request_body_and_rpc(
+        "/oauth/token",
+        small_body.as_bytes(),
+        Some("application/json"),
+    );
+    assert!(non_mcp_rpc.is_none());
+    assert!(!non_mcp_preview.contains("secret-small-key"));
+
+    // Exact 128 KiB boundary remains on the single-pass DOM path.
+    let prefix = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"boundary.tool","arguments":{"pad":""#;
+    let suffix = r#""}}}"#;
+    let exact_len = 128 * 1024;
+    let pad = "a".repeat(exact_len - prefix.len() - suffix.len());
+    let exact_body = format!("{prefix}{pad}{suffix}");
+    assert_eq!(exact_body.len(), exact_len);
+    let (exact_rpc, _, exact_cut) =
+        trace::format_request_body_and_rpc("/mcp", exact_body.as_bytes(), Some("application/json"));
+    assert_eq!(exact_rpc.as_deref(), Some("tools/call:boundary.tool"));
+    assert!(exact_cut);
+
+    // 2. > 128 KiB truncated payload extracts rpc_method via DOM-free scan and redacts secrets.
+    let big_pad = "x".repeat(140 * 1024);
+    let big_body = format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"file.write","arguments":{{"api_key":"secret-big-key","content":"{big_pad}"}}}}}}"#
+    );
+    let truncated_slice = &big_body.as_bytes()[..128 * 1024 + 1];
+    let (big_rpc, big_preview, big_cut) =
+        trace::format_request_body_and_rpc("/mcp", truncated_slice, Some("application/json"));
+    assert_eq!(big_rpc.as_deref(), Some("tools/call:file.write"));
+    assert!(big_cut);
+    assert!(!big_preview.contains("secret-big-key"));
+    assert!(big_preview.contains("[REDACTED]"));
+
+    // 3. Edge cases for DOM-free extract_rpc_method_scan.
+    assert_eq!(
+        trace::extract_rpc_method_scan(
+            br#"{"params":{"arguments":{"name":"wrong.tool","method":"fake"},"name":"real.tool"},"method":"tools/call"}"#
+        )
+        .as_deref(),
+        Some("tools/call:real.tool")
+    );
+    assert_eq!(
+        trace::extract_rpc_method_scan(
+            br#"{"method":"tools\/call","params":{"name":"pkg\/tool\"1","arguments":{"blob":"cut"#
+        )
+        .as_deref(),
+        Some("tools/call:pkg/tool\"1")
+    );
+    assert_eq!(trace::extract_rpc_method_scan(br#"{"method":123}"#), None);
+    assert_eq!(
+        trace::extract_rpc_method_scan(br#"{"method":"tools/ca"#),
+        None
+    );
+    assert_eq!(
+        trace::extract_rpc_method_scan(br#"{"method":"tools/call","params":{"arguments":{}"#),
+        Some("tools/call".to_string())
+    );
+
+    // 4. Live SSE subscriber path offloads build+broadcast asynchronously and delivers redacted event.
+    let (state, token) = bearer_state(&["tools:read"]);
+    let ws_id = auth::default_workspace().to_string();
+    let app = mcp_app_for_workspace(ws_id.clone(), state.clone());
+    let mut sse_rx = state.control.subscribe_events();
+
+    let init_req = Request::builder()
+        .method(Method::POST)
+        .uri("/mcp")
+        .header("host", HOST)
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {token}"))
+        .body(initialize_body())
+        .unwrap();
+    let res = app.oneshot(init_req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    state.control.request_traces.flush();
+    assert_eq!(state.control.request_traces.dropped_traces(), 0);
+
+    let ev_payload = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let (ev_name, payload) = sse_rx.recv().await.unwrap();
+            if ev_name == "workspace.trace" {
+                break payload;
+            }
+        }
+    })
+    .await
+    .expect("expected workspace.trace SSE event");
+    assert!(!ev_payload.contains(&token));
+    assert!(ev_payload.contains("Bearer [REDACTED]"));
+    let ev_json: serde_json::Value = serde_json::from_str(&ev_payload).unwrap();
+    assert_eq!(ev_json["workspace_id"], ws_id);
+    assert_eq!(ev_json["trace"]["rpc_method"], "initialize");
+
+    let recent = state.control.request_traces.recent(&ws_id);
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].rpc_method.as_deref(), Some("initialize"));
+}

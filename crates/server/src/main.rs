@@ -674,6 +674,7 @@ async fn run(cfg: config::Config, env: EnvLookup) {
         .webhooks
         .drain(std::time::Duration::from_secs(2), &logger)
         .await;
+    state.control.request_traces.flush();
     signal_task.abort();
     if let Err(e) = serve_result {
         logger.error("control plane stopped", &[field("error", &e.to_string())]);

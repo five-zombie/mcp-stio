@@ -379,6 +379,7 @@ pub async fn prometheus_metrics(
         .persist_errors
         .load(std::sync::atomic::Ordering::Relaxed);
     let dropped_logs = state.control.logger.dropped_logs();
+    let dropped_traces = state.control.request_traces.dropped_traces();
 
     let ws_rows = {
         let db = mcp_studio_core::lock(&state.runtime.db);
@@ -444,6 +445,14 @@ pub async fn prometheus_metrics(
     out.push_str("# TYPE mcp_studio_logger_dropped_logs_total counter\n");
     out.push_str(&format!(
         "mcp_studio_logger_dropped_logs_total {dropped_logs}\n"
+    ));
+
+    out.push_str(
+        "# HELP mcp_studio_trace_dropped_total Async HTTP trace jobs dropped due to queue limits, shutdown, or memory pressure.\n",
+    );
+    out.push_str("# TYPE mcp_studio_trace_dropped_total counter\n");
+    out.push_str(&format!(
+        "mcp_studio_trace_dropped_total {dropped_traces}\n"
     ));
 
     let res = state.runtime.governor.snapshot();

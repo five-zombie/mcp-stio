@@ -177,6 +177,194 @@ pub(crate) fn redact_large_json_preview(input: &str) -> String {
     out
 }
 
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+/// Parse a closed JSON string literal starting at `start` without constructing a DOM.
+/// Returns `None` if the literal is malformed or truncated before the closing quote.
+fn parse_json_string_literal(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    if start >= bytes.len() || bytes[start] != b'"' {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut has_escape = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                has_escape = true;
+                if i + 1 >= bytes.len() {
+                    return None;
+                }
+                i += 2;
+            }
+            b'"' => {
+                let decoded = if has_escape {
+                    serde_json::from_slice::<String>(&bytes[start..=i]).ok()?
+                } else {
+                    std::str::from_utf8(&bytes[start + 1..i]).ok()?.to_string()
+                };
+                return Some((decoded, i + 1));
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+fn json_key_matches(bytes: &[u8], key_start: usize, key_end: usize, expected: &[u8]) -> bool {
+    let raw = &bytes[key_start..key_end];
+    if !raw.contains(&b'\\') {
+        return raw == expected;
+    }
+    serde_json::from_slice::<String>(&bytes[key_start - 1..=key_end])
+        .is_ok_and(|decoded| decoded.as_bytes() == expected)
+}
+
+fn scan_params_tool_name(
+    bytes: &[u8],
+    start: usize,
+    stop_on_name: bool,
+) -> (Option<String>, usize) {
+    if start >= bytes.len() || bytes[start] != b'{' {
+        return (None, skip_json_value(bytes, start));
+    }
+    let mut tool_name: Option<String> = None;
+    let mut i = skip_ws(bytes, start + 1);
+    while i < bytes.len() {
+        if bytes[i] == b'}' {
+            return (tool_name, i + 1);
+        }
+        if bytes[i] != b'"' {
+            return (tool_name, skip_json_value(bytes, start));
+        }
+        let key_start = i + 1;
+        let after_key = skip_json_string(bytes, i);
+        if after_key <= key_start || bytes[after_key - 1] != b'"' {
+            return (tool_name, bytes.len());
+        }
+        let key_end = after_key - 1;
+        let mut val_i = skip_ws(bytes, after_key);
+        if val_i >= bytes.len() || bytes[val_i] != b':' {
+            return (tool_name, bytes.len());
+        }
+        val_i = skip_ws(bytes, val_i + 1);
+        let next_i = if tool_name.is_none() && json_key_matches(bytes, key_start, key_end, b"name")
+        {
+            if let Some((tool, after_val)) = parse_json_string_literal(bytes, val_i) {
+                if stop_on_name {
+                    return (Some(tool), after_val);
+                }
+                tool_name = Some(tool);
+                after_val
+            } else {
+                skip_json_value(bytes, val_i)
+            }
+        } else {
+            skip_json_value(bytes, val_i)
+        };
+        if next_i <= i {
+            return (tool_name, bytes.len());
+        }
+        i = skip_ws(bytes, next_i);
+        if i < bytes.len() && bytes[i] == b',' {
+            i = skip_ws(bytes, i + 1);
+        } else if i < bytes.len() && bytes[i] == b'}' {
+            return (tool_name, i + 1);
+        } else {
+            return (tool_name, bytes.len());
+        }
+    }
+    (tool_name, bytes.len())
+}
+
+/// Lightweight DOM-free scan for top-level `"method"` and `"params"."name"` in large or
+/// truncated JSON-RPC payloads (`> MAX_TRACE_JSON_PARSE_BYTES`, `T-PERF.2.1`).
+pub(super) fn extract_rpc_method_scan(bytes: &[u8]) -> Option<String> {
+    let mut i = skip_ws(bytes, 0);
+    if i >= bytes.len() || bytes[i] != b'{' {
+        return None;
+    }
+    i = skip_ws(bytes, i + 1);
+    let mut method: Option<String> = None;
+    let mut tool_name: Option<String> = None;
+    while i < bytes.len() {
+        if bytes[i] == b'}' {
+            break;
+        }
+        if bytes[i] != b'"' {
+            break;
+        }
+        let key_start = i + 1;
+        let after_key = skip_json_string(bytes, i);
+        if after_key <= key_start || bytes[after_key - 1] != b'"' {
+            break;
+        }
+        let key_end = after_key - 1;
+        let mut val_i = skip_ws(bytes, after_key);
+        if val_i >= bytes.len() || bytes[val_i] != b':' {
+            break;
+        }
+        val_i = skip_ws(bytes, val_i + 1);
+        let next_i = if method.is_none() && json_key_matches(bytes, key_start, key_end, b"method") {
+            match parse_json_string_literal(bytes, val_i) {
+                Some((m, after_val)) => {
+                    method = Some(m);
+                    after_val
+                }
+                None => return None,
+            }
+        } else if tool_name.is_none() && json_key_matches(bytes, key_start, key_end, b"params") {
+            let (found_name, after_val) = scan_params_tool_name(bytes, val_i, method.is_some());
+            if found_name.is_some() {
+                tool_name = found_name;
+            }
+            after_val
+        } else {
+            skip_json_value(bytes, val_i)
+        };
+        if let Some(ref m) = method
+            && (m != "tools/call" || tool_name.is_some())
+        {
+            break;
+        }
+        if next_i <= i {
+            break;
+        }
+        i = skip_ws(bytes, next_i);
+        if i < bytes.len() && bytes[i] == b',' {
+            i = skip_ws(bytes, i + 1);
+        } else {
+            break;
+        }
+    }
+    let m = method?;
+    if m == "tools/call"
+        && let Some(tool) = tool_name
+    {
+        return Some(format!("{m}:{tool}"));
+    }
+    Some(m)
+}
+
+fn extract_rpc_method_from_value(root: &serde_json::Value) -> Option<String> {
+    let method = root.get("method")?.as_str()?;
+    if method == "tools/call"
+        && let Some(tool) = root
+            .get("params")
+            .and_then(|p| p.get("name"))
+            .and_then(|n| n.as_str())
+    {
+        return Some(format!("{method}:{tool}"));
+    }
+    Some(method.to_string())
+}
+
 fn format_body_preview(bytes: &[u8], content_type: Option<&str>) -> (String, bool) {
     if bytes.is_empty() {
         return (String::new(), false);
@@ -208,21 +396,46 @@ fn format_body_preview(bytes: &[u8], content_type: Option<&str>) -> (String, boo
     (head.to_string(), cut)
 }
 
-fn extract_rpc_method(path: &str, body: &[u8]) -> Option<String> {
-    if path != "/mcp" || body.is_empty() {
-        return None;
+/// Extract the MCP JSON-RPC method label and redacted preview in a single JSON pass for
+/// payloads `<= MAX_TRACE_JSON_PARSE_BYTES`, or via a DOM-free scan for larger payloads (`T-PERF.2.1`).
+pub(super) fn format_request_body_and_rpc(
+    path: &str,
+    bytes: &[u8],
+    content_type: Option<&str>,
+) -> (Option<String>, String, bool) {
+    if bytes.is_empty() {
+        return (None, String::new(), false);
     }
-    let root: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let method = root.get("method")?.as_str()?;
-    if method == "tools/call"
-        && let Some(tool) = root
-            .get("params")
-            .and_then(|p| p.get("name"))
-            .and_then(|n| n.as_str())
-    {
-        return Some(format!("{method}:{tool}"));
+    let ct = content_type.unwrap_or("").to_ascii_lowercase();
+    if ct.starts_with("application/x-www-form-urlencoded") {
+        let (preview, cut) = format_body_preview(bytes, content_type);
+        return (None, preview, cut);
     }
-    Some(method.to_string())
+    if bytes.len() > MAX_TRACE_JSON_PARSE_BYTES {
+        let rpc = if path == "/mcp" {
+            extract_rpc_method_scan(bytes)
+        } else {
+            None
+        };
+        let prefix =
+            String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_TRACE_BODY_PREVIEW + 64)]);
+        let (head, _) = truncate_utf8_bytes(&prefix, MAX_TRACE_BODY_PREVIEW);
+        return (rpc, redact_large_json_preview(head), true);
+    }
+    let (rpc, rendered) = if let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(bytes) {
+        let rpc = if path == "/mcp" {
+            extract_rpc_method_from_value(&v)
+        } else {
+            None
+        };
+        crate::observability::redact_json_value(&mut v);
+        let text = serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string());
+        (rpc, text)
+    } else {
+        (None, String::from_utf8_lossy(bytes).into_owned())
+    };
+    let (head, cut) = truncate_utf8_bytes(&rendered, MAX_TRACE_BODY_PREVIEW);
+    (rpc, head.to_string(), cut)
 }
 
 pub(super) async fn trace_mcp_http(
@@ -318,15 +531,38 @@ pub(super) async fn trace_mcp_http(
         let resp_raw_capture =
             resp_bytes[..resp_bytes.len().min(MAX_TRACE_RAW_DEFERRED_BYTES)].to_vec();
 
+        let has_live_subs = state.control.has_live_subscribers();
+        let approx_bytes = if has_live_subs {
+            let hdr_bytes: usize = request_headers
+                .iter()
+                .chain(response_headers.iter())
+                .map(|(k, v)| k.len().saturating_add(v.len()))
+                .sum();
+            req_raw_capture
+                .len()
+                .saturating_add(resp_raw_capture.len())
+                .saturating_add(hdr_bytes)
+                .saturating_add(512)
+        } else {
+            0
+        };
         let trace_id = state.control.request_traces.next_id();
         let ws_for_build = workspace_id.clone();
         let build_entry = move || {
-            let rpc_method = extract_rpc_method(&path, &req_raw_capture);
-            let (request_body, req_truncated) = if read_overflow {
-                ("[request body exceeded max_body limit]".to_string(), true)
+            let (rpc_method, request_body, req_truncated) = if read_overflow {
+                (
+                    None,
+                    "[request body exceeded max_body limit]".to_string(),
+                    true,
+                )
             } else {
-                let (body_str, cut) = format_body_preview(&req_raw_capture, req_ct.as_deref());
-                (body_str, cut || request_body_bytes > req_raw_capture.len())
+                let (rpc, body_str, cut) =
+                    format_request_body_and_rpc(&path, &req_raw_capture, req_ct.as_deref());
+                (
+                    rpc,
+                    body_str,
+                    cut || request_body_bytes > req_raw_capture.len(),
+                )
             };
             let (resp_body_str, resp_cut) =
                 format_body_preview(&resp_raw_capture, resp_ct.as_deref());
@@ -353,16 +589,26 @@ pub(super) async fn trace_mcp_http(
             }
         };
 
-        if state.control.has_live_subscribers() {
-            let entry = build_entry();
-            let sse_payload = serde_json::json!({
-                "workspace_id": &workspace_id,
-                "trace": &entry,
-            });
-            state.control.request_traces.record(entry);
-            state
-                .control
-                .publish_event("workspace.trace", sse_payload.to_string());
+        if has_live_subs {
+            let weak_state = Arc::downgrade(&state);
+            let ws_for_sse = workspace_id.clone();
+            state.control.request_traces.enqueue_async(
+                workspace_id.clone(),
+                approx_bytes,
+                build_entry,
+                move |entry| {
+                    if let Some(st) = weak_state.upgrade()
+                        && st.control.has_live_subscribers()
+                    {
+                        let sse_payload = serde_json::json!({
+                            "workspace_id": &ws_for_sse,
+                            "trace": entry,
+                        });
+                        st.control
+                            .publish_event("workspace.trace", sse_payload.to_string());
+                    }
+                },
+            );
         } else {
             state
                 .control
