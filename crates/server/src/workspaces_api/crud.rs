@@ -792,6 +792,7 @@ pub async fn workspaces_delete(
         );
     }
     state.runtime.invalidate_workspace_meta(&ws.id);
+    state.runtime.clear_workspace_counters(&ws.id);
 
     Ok(Json(json!({ "data": { "deleted": true, "id": ws.id } })).into_response())
 }

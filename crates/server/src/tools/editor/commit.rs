@@ -318,6 +318,7 @@ impl ToolRuntime {
         })?;
 
         let mut provenance_ids: Vec<i64> = Vec::with_capacity(committed_entries.len());
+        let mut symbol_index_touched = false;
         {
             let conn = mcp_studio_core::lock(&self.db);
             if let Err(e) = repo::release_ticket_locks(conn.conn(), workspace_id, tid) {
@@ -377,6 +378,7 @@ impl ToolRuntime {
                         let abs = proj_dir.join(path);
                         if let Ok(content) = std::fs::read_to_string(&abs) {
                             let mtime = mcp_studio_storage::symbol_index::file_mtime_ms(&abs);
+                            symbol_index_touched = true;
                             if let Err(e) = mcp_studio_storage::symbol_index::reindex_file(
                                 conn.conn(),
                                 workspace_id,
@@ -438,6 +440,7 @@ impl ToolRuntime {
                                 );
                             }
                         }
+                        symbol_index_touched = true;
                         if let Err(e) = mcp_studio_storage::symbol_index::remove_file(
                             conn.conn(),
                             workspace_id,
@@ -459,6 +462,9 @@ impl ToolRuntime {
                     }
                 }
             }
+        }
+        if symbol_index_touched {
+            self.invalidate_symbol_count(workspace_id);
         }
 
         let (first_path, first_bytes) = committed_entries

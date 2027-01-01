@@ -76,6 +76,7 @@ impl ToolRuntime {
                 crate::virtual_editor::revert_provenance_entry(&proj_dir, &entry, force)
                     .map_err(|e| ToolFailure::new("revert_failed", e))?;
 
+            let mut symbol_index_touched = false;
             let (revert_prov_id, deleted_after_revert) = {
                 let conn = mcp_studio_core::lock(&self.db);
                 let marked = mcp_studio_storage::edit_provenance::mark_reverted(
@@ -135,6 +136,7 @@ impl ToolRuntime {
                     match std::fs::read_to_string(&abs) {
                         Ok(content) => {
                             let mtime = mcp_studio_storage::symbol_index::file_mtime_ms(&abs);
+                            symbol_index_touched = true;
                             if let Err(e) = mcp_studio_storage::symbol_index::reindex_file(
                                 conn.conn(),
                                 workspace_id,
@@ -170,25 +172,31 @@ impl ToolRuntime {
                             );
                         }
                     }
-                } else if let Err(e) = mcp_studio_storage::symbol_index::remove_file(
-                    conn.conn(),
-                    workspace_id,
-                    &entry.path,
-                ) {
-                    self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
-                    eprintln!(
-                        "{}",
-                        json!({
-                            "level": "warn",
-                            "msg": "failed to remove deleted file from symbol index after edit.revert",
-                            "workspace_id": workspace_id,
-                            "path": entry.path,
-                            "error": e.to_string(),
-                        })
-                    );
+                } else {
+                    symbol_index_touched = true;
+                    if let Err(e) = mcp_studio_storage::symbol_index::remove_file(
+                        conn.conn(),
+                        workspace_id,
+                        &entry.path,
+                    ) {
+                        self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                        eprintln!(
+                            "{}",
+                            json!({
+                                "level": "warn",
+                                "msg": "failed to remove deleted file from symbol index after edit.revert",
+                                "workspace_id": workspace_id,
+                                "path": entry.path,
+                                "error": e.to_string(),
+                            })
+                        );
+                    }
                 }
                 (Some(rev_id), !exists_after)
             };
+            if symbol_index_touched {
+                self.invalidate_symbol_count(workspace_id);
+            }
             if deleted_after_revert {
                 mcp_studio_ast_engine::close_lsp_document(&proj_dir, &entry.path);
             }

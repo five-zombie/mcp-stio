@@ -5001,3 +5001,162 @@ fn t_44_4_freeze_parity_review_protects_janitor_and_blocks_ai_self_resume() {
         );
     });
 }
+
+#[test]
+fn t_perf_2_3_atomic_tool_call_queue_savepoints_roll_back() {
+    let (_dir, db, now) = setup();
+    let mk_call = |id: &str, idem: Option<&str>| ToolCall {
+        id: id.into(),
+        workspace_id: DEFAULT_WORKSPACE.into(),
+        ticket_id: None,
+        agent_id: Some("agent-tx".into()),
+        tool_name: "workflow.status".into(),
+        state: "queued".into(),
+        idempotency_key: idem.map(str::to_string),
+        deadline_at: Some(now + 60_000),
+        created_at: now,
+        started_at: None,
+        finished_at: None,
+        error_code: None,
+    };
+    fn mk_dq<'a>(id: &'a str, idem: Option<&'a str>, now: i64) -> crate::queue::NewDurableJob<'a> {
+        crate::queue::NewDurableJob {
+            id,
+            workspace_id: DEFAULT_WORKSPACE,
+            idempotency_key: idem,
+            tool_name: "workflow.status",
+            agent_id: "agent-tx",
+            session_id: None,
+            ticket_id: None,
+            is_idempotent: true,
+            payload_json: "{}",
+            max_attempts: 3,
+            now,
+        }
+    }
+
+    with_conn(&db, |c| {
+        // 1. Happy path: enqueue -> running -> succeeded/completed and failed/failed.
+        let c1 = mk_call("tc_ok_1", Some("idem-ok-1"));
+        enqueue_tool_call_atomic(c, &c1, &mk_dq("tc_ok_1", Some("idem-ok-1"), now)).unwrap();
+        assert!(mark_tool_call_running_atomic(c, "tc_ok_1", now + 10).unwrap());
+        assert!(finish_tool_call_atomic(c, "tc_ok_1", "succeeded", None, None, now + 20).unwrap());
+
+        let (tc1_state, tc1_started, tc1_finished): (String, Option<i64>, Option<i64>) = c
+            .query_row(
+                "SELECT state, started_at, finished_at FROM tool_calls WHERE id = 'tc_ok_1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(tc1_state, "succeeded");
+        assert_eq!(tc1_started, Some(now + 10));
+        assert_eq!(tc1_finished, Some(now + 20));
+        let dq1 = crate::queue::get_job(c, "tc_ok_1").unwrap().unwrap();
+        assert_eq!(dq1.state, "completed");
+        assert_eq!(dq1.attempt_count, 1);
+
+        let c2 = mk_call("tc_fail_1", None);
+        enqueue_tool_call_atomic(c, &c2, &mk_dq("tc_fail_1", None, now)).unwrap();
+        assert!(mark_tool_call_running_atomic(c, "tc_fail_1", now + 11).unwrap());
+        assert!(
+            finish_tool_call_atomic(
+                c,
+                "tc_fail_1",
+                "failed",
+                Some("boom"),
+                Some("boom"),
+                now + 21
+            )
+            .unwrap()
+        );
+        let (tc2_state, tc2_err): (String, Option<String>) = c
+            .query_row(
+                "SELECT state, error_code FROM tool_calls WHERE id = 'tc_fail_1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(tc2_state, "failed");
+        assert_eq!(tc2_err.as_deref(), Some("boom"));
+        let dq2 = crate::queue::get_job(c, "tc_fail_1").unwrap().unwrap();
+        assert_eq!(dq2.state, "failed");
+        assert_eq!(dq2.last_error.as_deref(), Some("boom"));
+
+        // 2. Duplicate tool_calls key returns ToolCall(Duplicate(_)) specifically.
+        let dup_call = mk_call("tc_dup", Some("idem-ok-1"));
+        let dup_err =
+            enqueue_tool_call_atomic(c, &dup_call, &mk_dq("tc_dup", Some("idem-ok-1"), now))
+                .unwrap_err();
+        assert!(matches!(
+            dup_err,
+            ToolCallTxError::ToolCall(TicketError::Duplicate(_))
+        ));
+        assert!(crate::queue::get_job(c, "tc_dup").unwrap().is_none());
+
+        // 3. Queue insert failure rolls back tool_calls and is tagged ToolCallTxError::Queue.
+        c.execute_batch(
+            "CREATE TRIGGER tr_fail_dq_ins BEFORE INSERT ON durable_queue_jobs
+             BEGIN SELECT RAISE(ABORT, 'injected queue insert failure'); END;",
+        )
+        .unwrap();
+        let c_rb = mk_call("tc_rb_enq", Some("idem-rb-1"));
+        let q_err = enqueue_tool_call_atomic(c, &c_rb, &mk_dq("tc_rb_enq", Some("idem-rb-1"), now))
+            .unwrap_err();
+        assert!(matches!(q_err, ToolCallTxError::Queue(_)), "got {q_err:?}");
+        let count_rb: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM tool_calls WHERE id = 'tc_rb_enq'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count_rb, 0);
+        c.execute_batch("DROP TRIGGER tr_fail_dq_ins;").unwrap();
+
+        // 4. Queue update failures roll back running and terminal tool_calls transitions.
+        let c_u = mk_call("tc_rb_upd", None);
+        enqueue_tool_call_atomic(c, &c_u, &mk_dq("tc_rb_upd", None, now)).unwrap();
+        c.execute_batch(
+            "CREATE TRIGGER tr_fail_dq_upd BEFORE UPDATE ON durable_queue_jobs
+             BEGIN SELECT RAISE(ABORT, 'injected queue update failure'); END;",
+        )
+        .unwrap();
+        let run_err = mark_tool_call_running_atomic(c, "tc_rb_upd", now + 50).unwrap_err();
+        assert!(
+            matches!(run_err, ToolCallTxError::Queue(_)),
+            "got {run_err:?}"
+        );
+        let fin_ok_err =
+            finish_tool_call_atomic(c, "tc_rb_upd", "succeeded", None, None, now + 60).unwrap_err();
+        assert!(
+            matches!(fin_ok_err, ToolCallTxError::Queue(_)),
+            "got {fin_ok_err:?}"
+        );
+        let fin_fail_err =
+            finish_tool_call_atomic(c, "tc_rb_upd", "failed", Some("e"), Some("e"), now + 70)
+                .unwrap_err();
+        assert!(
+            matches!(fin_fail_err, ToolCallTxError::Queue(_)),
+            "got {fin_fail_err:?}"
+        );
+
+        let (state_after, started_after, finished_after, err_after): (
+            String,
+            Option<i64>,
+            Option<i64>,
+            Option<String>,
+        ) = c
+            .query_row(
+                "SELECT state, started_at, finished_at, error_code FROM tool_calls WHERE id = 'tc_rb_upd'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(state_after, "queued");
+        assert_eq!(started_after, None);
+        assert_eq!(finished_after, None);
+        assert_eq!(err_after, None);
+        c.execute_batch("DROP TRIGGER tr_fail_dq_upd;").unwrap();
+    });
+}

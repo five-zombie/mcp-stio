@@ -104,22 +104,33 @@ impl ToolRuntime {
         };
         let cost_micros =
             mcp_studio_core::policy::estimate_cost_micros(input_tokens, output_tokens, &cfg);
-        let db = crate::timing::lock_db_timed(&self.db);
-        if mcp_studio_storage::workspaces::record_token_usage(
-            db.conn(),
-            workspace_id,
-            agent_id,
-            session_key,
-            &bucket,
-            input_tokens,
-            output_tokens,
-            delta_saved_tokens,
-            cost_micros,
-            now_ms,
-        )
-        .is_err()
-        {
-            self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+        let write_res = {
+            let db = crate::timing::lock_db_timed(&self.db);
+            mcp_studio_storage::workspaces::record_token_usage(
+                db.conn(),
+                workspace_id,
+                agent_id,
+                session_key,
+                &bucket,
+                input_tokens,
+                output_tokens,
+                delta_saved_tokens,
+                cost_micros,
+                now_ms,
+            )
+        };
+        match write_res {
+            Ok(()) => {
+                self.record_daily_tokens_flushed(
+                    workspace_id,
+                    &bucket,
+                    input_tokens.saturating_add(output_tokens),
+                );
+            }
+            Err(_) => {
+                self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                self.invalidate_daily_tokens(workspace_id);
+            }
         }
     }
 

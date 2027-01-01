@@ -43,6 +43,7 @@ mod metrics;
 mod notices;
 mod plans;
 mod profile;
+pub(crate) mod quota_counters;
 mod readonly;
 mod runtime_config;
 pub(crate) mod sessions;
@@ -125,6 +126,8 @@ pub struct ToolRuntime {
     pub session_touch_cache: Mutex<sessions::SessionTouchCache>,
     /// Bounded LRU cache for read-mostly workspace config metadata (`T-PERF.2.2`).
     pub workspace_meta_cache: Mutex<workspace_meta_cache::WorkspaceMetaCache>,
+    /// Bounded LRU cache for per-workspace `daily_tokens` and `symbol_count` quota counters (`T-PERF.2.3`).
+    pub quota_counters: Mutex<quota_counters::WorkspaceCounterCache>,
     /// Project directories allowed for mutation (T-3.8; deny by default).
     pub trusted_dir_projects: Vec<PathBuf>,
     pub max_contract_mutations: u32,

@@ -74,6 +74,7 @@ impl ToolRuntime {
             workspace_meta_cache: Mutex::new(
                 super::workspace_meta_cache::WorkspaceMetaCache::default(),
             ),
+            quota_counters: Mutex::new(super::quota_counters::WorkspaceCounterCache::default()),
             trusted_dir_projects,
             max_contract_mutations: 2,
             lease_ms: 30 * 60 * 1000,
@@ -186,6 +187,11 @@ impl ToolRuntime {
             cache.reclaim(cache_level, allow_heavy)
         };
         freed_bytes = freed_bytes.saturating_add((meta_evicted as u64).saturating_mul(2_048));
+        let counter_evicted = {
+            let mut counters = mcp_studio_core::lock(&self.quota_counters);
+            counters.reclaim(cache_level, allow_heavy)
+        };
+        freed_bytes = freed_bytes.saturating_add((counter_evicted as u64).saturating_mul(128));
         let srp_freed = {
             let mut cache = mcp_studio_core::lock(&self.srp_cache);
             cache.reclaim(cache_level, allow_heavy)
@@ -406,11 +412,36 @@ impl ToolRuntime {
                 format!("failed to load workspace quotas: {e}"),
             ))
         })?;
-        let (daily_tokens, index_symbols) = if cfg.max_daily_tokens > 0 || cfg.max_index_symbols > 0
+        let (daily_lookup, sym_lookup) = {
+            let mut counters = mcp_studio_core::lock(&self.quota_counters);
+            let d = if cfg.max_daily_tokens > 0 {
+                counters.get_daily_tokens(workspace_id, &bucket)
+            } else {
+                (0, Some(0))
+            };
+            let s = if cfg.max_index_symbols > 0 {
+                counters.get_symbol_count(workspace_id)
+            } else {
+                (0, Some(0))
+            };
+            (d, s)
+        };
+        let (daily_obs_epoch, cached_daily) = daily_lookup;
+        let (sym_obs_epoch, cached_syms) = sym_lookup;
+        let (daily_tokens, index_symbols) = if let (Some(d), Some(s)) = (cached_daily, cached_syms)
         {
-            let db = crate::timing::lock_db_timed(&self.db);
-            let daily = if cfg.max_daily_tokens > 0 {
-                mcp_studio_storage::workspaces::daily_tokens_used(db.conn(), workspace_id, &bucket)
+            (d, s)
+        } else {
+            let (loaded_daily, loaded_syms) = {
+                let db = crate::timing::lock_db_timed(&self.db);
+                let d = if let Some(hit) = cached_daily {
+                    hit
+                } else {
+                    mcp_studio_storage::workspaces::daily_tokens_used(
+                        db.conn(),
+                        workspace_id,
+                        &bucket,
+                    )
                     .map_err(|e| {
                         self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
                         QuotaCheckError::Db(ToolFailure::new(
@@ -418,24 +449,29 @@ impl ToolRuntime {
                             format!("failed to query workspace daily token usage: {e}"),
                         ))
                     })?
-            } else {
-                0
+                };
+                let s = if let Some(hit) = cached_syms {
+                    hit
+                } else {
+                    mcp_studio_storage::workspaces::workspace_symbol_count(db.conn(), workspace_id)
+                        .map_err(|e| {
+                            self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                            QuotaCheckError::Db(ToolFailure::new(
+                                "db_error",
+                                format!("failed to query workspace symbol count: {e}"),
+                            ))
+                        })?
+                };
+                (d, s)
             };
-            let syms = if cfg.max_index_symbols > 0 {
-                mcp_studio_storage::workspaces::workspace_symbol_count(db.conn(), workspace_id)
-                    .map_err(|e| {
-                        self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
-                        QuotaCheckError::Db(ToolFailure::new(
-                            "db_error",
-                            format!("failed to query workspace symbol count: {e}"),
-                        ))
-                    })?
-            } else {
-                0
-            };
-            (daily, syms)
-        } else {
-            (0, 0)
+            let mut counters = mcp_studio_core::lock(&self.quota_counters);
+            if cached_daily.is_none() {
+                counters.seed_daily_tokens(workspace_id, &bucket, loaded_daily, daily_obs_epoch);
+            }
+            if cached_syms.is_none() {
+                counters.seed_symbol_count(workspace_id, loaded_syms, sym_obs_epoch);
+            }
+            (loaded_daily, loaded_syms)
         };
         let buffer_bytes = if cfg.max_buffer_bytes > 0 {
             let ve = mcp_studio_core::lock(&self.virtual_editor);

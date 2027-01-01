@@ -178,11 +178,10 @@ impl ToolRuntime {
         let now = now_ms();
         {
             let conn = crate::timing::lock_db_timed(&self.db);
-            repo::mark_tool_call(conn.conn(), &job.call_id, "running", None, now)
-                .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
-            if mcp_studio_storage::queue::mark_running(conn.conn(), &job.call_id, now).is_err() {
+            repo::mark_tool_call_running_atomic(conn.conn(), &job.call_id, now).map_err(|e| {
                 self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
-            }
+                ToolFailure::new("db_error", e.to_string())
+            })?;
         }
 
         // Acquire RAII MemoryClaimGuard before heavy allocation paths (`F29` / `D48` / `T-29.4`).
@@ -330,12 +329,15 @@ impl ToolRuntime {
                 // The tool result has already been executed — a failure to persist
                 // the history must not change the agent's answer, but MUST be visible:
                 // counted as persist_errors (NFR-4 alarm), not swallowed.
-                if repo::mark_tool_call(conn.conn(), &job.call_id, "succeeded", None, now2).is_err()
-                {
-                    self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
-                }
-                if mcp_studio_storage::queue::mark_completed(conn.conn(), &job.call_id, now2)
-                    .is_err()
+                if repo::finish_tool_call_atomic(
+                    conn.conn(),
+                    &job.call_id,
+                    "succeeded",
+                    None,
+                    None,
+                    now2,
+                )
+                .is_err()
                 {
                     self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
                 }
@@ -364,13 +366,15 @@ impl ToolRuntime {
                     "failed"
                 };
                 let conn = crate::timing::lock_db_timed(&self.db);
-                if repo::mark_tool_call(conn.conn(), &job.call_id, state, Some(&f.code), now2)
-                    .is_err()
-                {
-                    self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
-                }
-                if mcp_studio_storage::queue::mark_failed(conn.conn(), &job.call_id, &f.code, now2)
-                    .is_err()
+                if repo::finish_tool_call_atomic(
+                    conn.conn(),
+                    &job.call_id,
+                    state,
+                    Some(&f.code),
+                    Some(&f.code),
+                    now2,
+                )
+                .is_err()
                 {
                     self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
                 }
@@ -487,14 +491,6 @@ impl ToolRuntime {
         let payload_json = serde_json::to_string(&tool_args).unwrap_or_else(|_| "{}".into());
         let is_idempotent = mcp_studio_core::queue::is_tool_idempotent(&tool);
         {
-            let conn = crate::timing::lock_db_timed(&self.db);
-            repo::insert_tool_call(conn.conn(), &call_row).map_err(|e| match e {
-                TicketError::Duplicate(_) => ToolFailure::new(
-                    "idempotency_conflict",
-                    "idempotency_key is already used by another call that is still running",
-                ),
-                other => ToolFailure::new("db_error", other.to_string()),
-            })?;
             let dq = mcp_studio_storage::queue::NewDurableJob {
                 id: &call_row.id,
                 workspace_id,
@@ -508,9 +504,24 @@ impl ToolRuntime {
                 max_attempts: mcp_studio_storage::queue::DEFAULT_MAX_REPLAY_ATTEMPTS,
                 now,
             };
-            if mcp_studio_storage::queue::enqueue_checkpoint(conn.conn(), &dq).is_err() {
-                self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
-            }
+            let conn = crate::timing::lock_db_timed(&self.db);
+            repo::enqueue_tool_call_atomic(conn.conn(), &call_row, &dq).map_err(|e| match e {
+                repo::ToolCallTxError::ToolCall(TicketError::Duplicate(_)) => ToolFailure::new(
+                    "idempotency_conflict",
+                    "idempotency_key is already used by another call that is still running",
+                ),
+                repo::ToolCallTxError::ToolCall(other) => {
+                    ToolFailure::new("db_error", other.to_string())
+                }
+                repo::ToolCallTxError::Queue(q_err) => {
+                    self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                    ToolFailure::new("db_error", q_err.to_string())
+                }
+                repo::ToolCallTxError::Savepoint(sp_err) => {
+                    self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                    ToolFailure::new("db_error", sp_err.to_string())
+                }
+            })?;
         }
 
         let tool_for_guard = tool.clone();

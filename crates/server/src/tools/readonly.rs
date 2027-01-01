@@ -72,14 +72,26 @@ impl ToolRuntime {
             allow_full_scan,
             yield_between_files,
         );
-        let conn = mcp_studio_core::lock(&self.db);
-        mcp_studio_storage::symbol_index::apply_workspace_index_delta(
-            conn.conn(),
-            workspace_id,
-            &delta,
-            now,
-        )
-        .map_err(|e| ToolFailure::new("db_error", e.to_string()))
+        let sym_epoch = self.symbol_count_epoch();
+        let res = {
+            let conn = mcp_studio_core::lock(&self.db);
+            mcp_studio_storage::symbol_index::apply_workspace_index_delta(
+                conn.conn(),
+                workspace_id,
+                &delta,
+                now,
+            )
+        };
+        match res {
+            Ok(stats) => {
+                self.update_symbol_count_after_delta(workspace_id, stats.total_symbols, sym_epoch);
+                Ok(stats)
+            }
+            Err(e) => {
+                self.invalidate_symbol_count(workspace_id);
+                Err(ToolFailure::new("db_error", e.to_string()))
+            }
+        }
     }
 
     /// Async background symbol index sync gated by `MemoryClaimGuard` (`ClaimPriority::Background`).
@@ -129,14 +141,26 @@ impl ToolRuntime {
             tokio::task::yield_now().await;
         }
 
-        let conn = mcp_studio_core::lock(&self.db);
-        mcp_studio_storage::symbol_index::apply_workspace_index_delta(
-            conn.conn(),
-            workspace_id,
-            &delta,
-            now,
-        )
-        .map_err(|e| ToolFailure::new("db_error", e.to_string()))
+        let sym_epoch = self.symbol_count_epoch();
+        let res = {
+            let conn = mcp_studio_core::lock(&self.db);
+            mcp_studio_storage::symbol_index::apply_workspace_index_delta(
+                conn.conn(),
+                workspace_id,
+                &delta,
+                now,
+            )
+        };
+        match res {
+            Ok(stats) => {
+                self.update_symbol_count_after_delta(workspace_id, stats.total_symbols, sym_epoch);
+                Ok(stats)
+            }
+            Err(e) => {
+                self.invalidate_symbol_count(workspace_id);
+                Err(ToolFailure::new("db_error", e.to_string()))
+            }
+        }
     }
 
     pub(super) fn workspace_project_dir_and_exclusions(
@@ -1227,6 +1251,7 @@ impl ToolRuntime {
                 );
             }
         }
+        self.invalidate_symbol_count(workspace_id);
 
         let mode = mcp_studio_ast_engine::SymbolSourceMode::parse(&mode_str).unwrap_or_default();
         let lsp_allowed = self.effective_lsp_allowed(workspace_id, session_id, mode, now)?;

@@ -8181,9 +8181,11 @@ async fn t_sh_4_policy_quota_and_delegations_fail_closed_on_db_errors() {
             .execute("DROP TABLE agent_token_usage", [])
             .unwrap();
     }
+    rt.invalidate_daily_tokens(&ws_id);
     assert!(matches!(
         rt.check_workspace_quota(&ws_id, now).unwrap_err(),
-        QuotaCheckError::Db(ref tf) if tf.code == "db_error"
+        QuotaCheckError::Db(ref tf)
+            if tf.code == "db_error" && tf.message.contains("daily token usage")
     ));
     assert_eq!(rt.metrics.persist_errors.load(Ordering::Relaxed), 2);
     {
@@ -8196,6 +8198,7 @@ async fn t_sh_4_policy_quota_and_delegations_fail_closed_on_db_errors() {
             .unwrap();
     }
     rt.invalidate_workspace_meta(&ws_id);
+    rt.invalidate_symbol_count(&ws_id);
     assert!(matches!(
         rt.check_workspace_quota(&ws_id, now).unwrap_err(),
         QuotaCheckError::Db(ref tf)
@@ -13399,4 +13402,267 @@ async fn t_44_8_workspace_gates_runtime_enforcement_mcp_denial_and_visibility() 
 
     mcp_studio_core::remove_temp_dir(&proj_a);
     mcp_studio_core::remove_temp_dir(&proj_b);
+}
+
+#[tokio::test]
+async fn t_perf_2_3_quota_counters_sync_and_atomic_queue_error_semantics() {
+    let rt = runtime();
+    let proj = std::env::temp_dir().join(format!(
+        "mcp-studio-t-perf-2-3-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::write(
+        proj.join("src/lib.rs"),
+        "pub fn first() -> i32 { 1 }
+",
+    )
+    .unwrap();
+
+    let ws_id = DEFAULT_WORKSPACE.to_string();
+    let now = now_ms();
+    let bucket = mcp_studio_core::policy::utc_bucket_day(now);
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        mcp_studio_storage::workspaces::update(
+            db.conn(),
+            &ws_id,
+            &mcp_studio_storage::workspaces::WorkspacePatch {
+                project_dir: Some(proj.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        mcp_studio_storage::workspaces::set_quotas(
+            db.conn(),
+            &ws_id,
+            &mcp_studio_core::policy::WorkspaceQuotaConfig {
+                max_daily_tokens: 100_000,
+                max_index_symbols: 10_000,
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+    }
+    rt.invalidate_workspace_meta(&ws_id);
+
+    // 1. Seed daily_tokens and symbol_count via check_workspace_quota.
+    assert!(rt.check_workspace_quota(&ws_id, now).is_ok());
+    assert_eq!(
+        mcp_studio_core::lock(&rt.quota_counters)
+            .get_daily_tokens(&ws_id, &bucket)
+            .1,
+        Some(0)
+    );
+    assert_eq!(
+        mcp_studio_core::lock(&rt.quota_counters)
+            .get_symbol_count(&ws_id)
+            .1,
+        Some(0)
+    );
+
+    // 2. record_tool_usage_analytics increments the seeded daily_tokens counter directly.
+    rt.record_tool_usage_analytics(&ws_id, "agent-p23", "sess-p23", 400, 800, 0, 12, now);
+    let expected_delta = mcp_studio_core::policy::estimate_tokens(400)
+        + mcp_studio_core::policy::estimate_tokens(800);
+    let db_daily = {
+        let db = mcp_studio_core::lock(&rt.db);
+        mcp_studio_storage::workspaces::daily_tokens_used(db.conn(), &ws_id, &bucket).unwrap()
+    };
+    assert_eq!(db_daily, expected_delta);
+    assert_eq!(
+        mcp_studio_core::lock(&rt.quota_counters)
+            .get_daily_tokens(&ws_id, &bucket)
+            .1,
+        Some(expected_delta)
+    );
+
+    // 3. sync_workspace_index_nonblocking refreshes symbol_count directly from stats.total_symbols.
+    let stats = rt
+        .sync_workspace_index_nonblocking(&ws_id, &proj, &[], now)
+        .expect("sync_workspace_index_nonblocking ok");
+    assert!(stats.total_symbols >= 1);
+    assert_eq!(
+        mcp_studio_core::lock(&rt.quota_counters)
+            .get_symbol_count(&ws_id)
+            .1,
+        Some(stats.total_symbols as u64)
+    );
+
+    // 4. symbol.list triggers reindex_file and invalidates symbol_count cleanly.
+    rt.call_in_workspace(
+        &ws_id,
+        "agent-p23",
+        &json!({ "name": "symbol.list", "arguments": { "path": "src/lib.rs" } }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        mcp_studio_core::lock(&rt.quota_counters)
+            .get_symbol_count(&ws_id)
+            .1,
+        None
+    );
+
+    // 5. Enqueue queue failure maps to db_error (not idempotency_conflict) and rolls back tool_calls.
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        db.conn()
+            .execute_batch(
+                "CREATE TRIGGER tr_p23_fail_ins BEFORE INSERT ON durable_queue_jobs
+                 BEGIN SELECT RAISE(ABORT, 'dq insert boom'); END;",
+            )
+            .unwrap();
+    }
+    let pre_err = rt.metrics.persist_errors.load(Ordering::Relaxed);
+    let pre_calls: i64 = {
+        let db = mcp_studio_core::lock(&rt.db);
+        db.conn()
+            .query_row("SELECT COUNT(*) FROM tool_calls", [], |r| r.get(0))
+            .unwrap()
+    };
+    let enq_err = rt
+        .call_in_workspace(
+            &ws_id,
+            "agent-p23",
+            &json!({ "name": "workflow.status", "arguments": {} }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(enq_err.code, "db_error");
+    assert_eq!(
+        rt.metrics.persist_errors.load(Ordering::Relaxed),
+        pre_err + 1
+    );
+    let post_calls: i64 = {
+        let db = mcp_studio_core::lock(&rt.db);
+        db.conn()
+            .query_row("SELECT COUNT(*) FROM tool_calls", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(post_calls, pre_calls);
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        db.conn()
+            .execute_batch("DROP TRIGGER tr_p23_fail_ins;")
+            .unwrap();
+    }
+
+    // 6. Running transition queue failure rolls back tool_calls to queued and returns db_error.
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        db.conn()
+            .execute_batch(
+                "CREATE TRIGGER tr_p23_fail_run BEFORE UPDATE ON durable_queue_jobs
+                 WHEN NEW.state = 'running'
+                 BEGIN SELECT RAISE(ABORT, 'dq running boom'); END;",
+            )
+            .unwrap();
+    }
+    let pre_run_err = rt.metrics.persist_errors.load(Ordering::Relaxed);
+    let run_err = rt
+        .call_in_workspace(
+            &ws_id,
+            "agent-p23",
+            &json!({ "name": "workflow.status", "arguments": {} }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(run_err.code, "db_error");
+    assert_eq!(
+        rt.metrics.persist_errors.load(Ordering::Relaxed),
+        pre_run_err + 1
+    );
+    let last_state: String = {
+        let db = mcp_studio_core::lock(&rt.db);
+        db.conn()
+            .query_row(
+                "SELECT state FROM tool_calls ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(last_state, "queued");
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        db.conn()
+            .execute_batch("DROP TRIGGER tr_p23_fail_run;")
+            .unwrap();
+    }
+
+    // 7. Terminal finish queue failure keeps the tool's Ok result while bumping persist_errors once.
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        db.conn()
+            .execute_batch(
+                "CREATE TRIGGER tr_p23_fail_done BEFORE UPDATE ON durable_queue_jobs
+                 WHEN NEW.state = 'completed'
+                 BEGIN SELECT RAISE(ABORT, 'dq complete boom'); END;",
+            )
+            .unwrap();
+    }
+    let pre_fin_err = rt.metrics.persist_errors.load(Ordering::Relaxed);
+    let ok_val = rt
+        .call_in_workspace(
+            &ws_id,
+            "agent-p23",
+            &json!({ "name": "workflow.status", "arguments": {} }),
+        )
+        .await
+        .expect("finish persistence failure must not override completed tool result");
+    assert!(ok_val.get("current_stage").is_some());
+    assert_eq!(
+        rt.metrics.persist_errors.load(Ordering::Relaxed),
+        pre_fin_err + 1
+    );
+    let rolled_back_state: String = {
+        let db = mcp_studio_core::lock(&rt.db);
+        db.conn()
+            .query_row(
+                "SELECT state FROM tool_calls ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(rolled_back_state, "running");
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        db.conn()
+            .execute_batch("DROP TRIGGER tr_p23_fail_done;")
+            .unwrap();
+    }
+
+    // 8. record_token_usage failure increments persist_errors and invalidates daily_tokens.
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        db.conn()
+            .execute("DROP TABLE agent_token_usage", [])
+            .unwrap();
+    }
+    let pre_dt_err = rt.metrics.persist_errors.load(Ordering::Relaxed);
+    rt.record_tool_usage_analytics(&ws_id, "agent-p23", "sess-p23", 100, 100, 0, 5, now);
+    assert_eq!(
+        rt.metrics.persist_errors.load(Ordering::Relaxed),
+        pre_dt_err + 1
+    );
+    assert_eq!(
+        mcp_studio_core::lock(&rt.quota_counters)
+            .get_daily_tokens(&ws_id, &bucket)
+            .1,
+        None
+    );
+    assert!(matches!(
+        rt.check_workspace_quota(&ws_id, now).unwrap_err(),
+        QuotaCheckError::Db(ref tf) if tf.code == "db_error" && tf.message.contains("daily token usage")
+    ));
+
+    mcp_studio_core::remove_temp_dir(&proj);
 }

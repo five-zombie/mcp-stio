@@ -344,6 +344,99 @@ pub fn mark_tool_call(
     Ok(())
 }
 
+/// Structured error for atomic `tool_calls` + `durable_queue_jobs` savepoint writes (`T-PERF.2.3`).
+///
+/// Keeps `tool_calls` errors separate from queue errors so a `durable_queue_jobs` failure is never
+/// misclassified as an `idempotency_conflict`.
+#[derive(Debug)]
+pub enum ToolCallTxError {
+    ToolCall(TicketError),
+    Queue(DbError),
+    Savepoint(DbError),
+}
+
+impl std::fmt::Display for ToolCallTxError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ToolCall(e) => write!(f, "{e}"),
+            Self::Queue(e) => write!(f, "{e}"),
+            Self::Savepoint(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for ToolCallTxError {}
+
+fn with_savepoint<T>(
+    conn: &Connection,
+    name: &str,
+    f: impl FnOnce(&Connection) -> Result<T, ToolCallTxError>,
+) -> Result<T, ToolCallTxError> {
+    conn.execute_batch(&format!("SAVEPOINT {name};"))
+        .map_err(|e| ToolCallTxError::Savepoint(db_err(e)))?;
+    match f(conn) {
+        Ok(val) => {
+            conn.execute_batch(&format!("RELEASE SAVEPOINT {name};"))
+                .map_err(|e| ToolCallTxError::Savepoint(db_err(e)))?;
+            Ok(val)
+        }
+        Err(err) => {
+            if let Err(rb_err) = conn.execute_batch(&format!(
+                "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name};"
+            )) {
+                eprintln!("mcp-studio-storage: failed to roll back savepoint {name}: {rb_err}");
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Atomically insert a `tool_calls` row and its `durable_queue_jobs` checkpoint (`T-PERF.2.3`).
+pub fn enqueue_tool_call_atomic(
+    conn: &Connection,
+    call: &ToolCall,
+    dq: &crate::queue::NewDurableJob<'_>,
+) -> Result<(), ToolCallTxError> {
+    with_savepoint(conn, "sp_tc_enqueue", |c| {
+        insert_tool_call(c, call).map_err(ToolCallTxError::ToolCall)?;
+        crate::queue::enqueue_checkpoint(c, dq).map_err(ToolCallTxError::Queue)?;
+        Ok(())
+    })
+}
+
+/// Atomically mark a call `running` across `tool_calls` and `durable_queue_jobs` (`T-PERF.2.3`).
+pub fn mark_tool_call_running_atomic(
+    conn: &Connection,
+    call_id: &str,
+    now: i64,
+) -> Result<bool, ToolCallTxError> {
+    with_savepoint(conn, "sp_tc_running", |c| {
+        mark_tool_call(c, call_id, "running", None, now).map_err(ToolCallTxError::ToolCall)?;
+        crate::queue::mark_running(c, call_id, now).map_err(ToolCallTxError::Queue)
+    })
+}
+
+/// Atomically record terminal state across `tool_calls` and `durable_queue_jobs` (`T-PERF.2.3`).
+///
+/// When `queue_error` is `None`, marks the queue checkpoint `completed`; otherwise marks it `failed`.
+pub fn finish_tool_call_atomic(
+    conn: &Connection,
+    call_id: &str,
+    state: &str,
+    error_code: Option<&str>,
+    queue_error: Option<&str>,
+    now: i64,
+) -> Result<bool, ToolCallTxError> {
+    with_savepoint(conn, "sp_tc_finish", |c| {
+        mark_tool_call(c, call_id, state, error_code, now).map_err(ToolCallTxError::ToolCall)?;
+        match queue_error {
+            None => crate::queue::mark_completed(c, call_id, now),
+            Some(err) => crate::queue::mark_failed(c, call_id, err, now),
+        }
+        .map_err(ToolCallTxError::Queue)
+    })
+}
+
 fn row_to_tool_call(row: &rusqlite::Row) -> rusqlite::Result<ToolCall> {
     Ok(ToolCall {
         id: row.get(0)?,
