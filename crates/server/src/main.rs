@@ -677,9 +677,11 @@ async fn run(cfg: config::Config, env: EnvLookup) {
     signal_task.abort();
     if let Err(e) = serve_result {
         logger.error("control plane stopped", &[field("error", &e.to_string())]);
+        logger.flush();
         std::process::exit(2);
     }
     logger.info("mcp-studio stopped cleanly", &[]);
+    logger.flush();
 }
 
 fn spawn_shutdown_watcher(

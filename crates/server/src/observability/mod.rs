@@ -378,6 +378,7 @@ pub async fn prometheus_metrics(
         .metrics
         .persist_errors
         .load(std::sync::atomic::Ordering::Relaxed);
+    let dropped_logs = state.control.logger.dropped_logs();
 
     let ws_rows = {
         let db = mcp_studio_core::lock(&state.runtime.db);
@@ -435,6 +436,14 @@ pub async fn prometheus_metrics(
     out.push_str("# TYPE mcp_studio_persist_errors_total counter\n");
     out.push_str(&format!(
         "mcp_studio_persist_errors_total {persist_errors}\n"
+    ));
+
+    out.push_str(
+        "# HELP mcp_studio_logger_dropped_logs_total Log lines dropped when the bounded async writer channel was full or unavailable.\n",
+    );
+    out.push_str("# TYPE mcp_studio_logger_dropped_logs_total counter\n");
+    out.push_str(&format!(
+        "mcp_studio_logger_dropped_logs_total {dropped_logs}\n"
     ));
 
     let res = state.runtime.governor.snapshot();

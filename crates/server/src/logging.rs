@@ -7,7 +7,10 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use crate::config::Level;
 
@@ -68,6 +71,15 @@ pub fn int_field(name: &'static str, v: i64) -> Field {
 
 /// Rotate a per-workspace JSONL log file once it exceeds 5 MiB.
 const MAX_WS_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Bounded queue depth for asynchronous log writes (`T-PERF.1.4`).
+const LOG_CHANNEL_CAPACITY: usize = 4_096;
+
+/// Maximum open per-workspace log file handles retained in the writer LRU cache (`T-PERF.1.4`).
+const MAX_OPEN_WS_LOG_HANDLES: usize = 32;
+
+/// Default bounded wait when flushing queued logs to stderr/disk.
+const LOG_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Maximum captured HTTP request/response traces retained per workspace.
 /// Any request beyond this cap automatically evicts the oldest entry.
@@ -262,8 +274,185 @@ impl HttpTraceStore {
 
 type WorkspaceLogHook = Arc<dyn Fn(&str, &LogEntry) + Send + Sync>;
 
+enum LogCmd {
+    Stderr(String),
+    WorkspaceFile { path: PathBuf, line: String },
+    Flush(SyncSender<()>),
+}
+
+struct CachedLogFile {
+    file: fs::File,
+    bytes_written: u64,
+    last_used: u64,
+}
+
+struct LogWriterState {
+    handles: HashMap<PathBuf, CachedLogFile>,
+    max_handles: usize,
+    max_file_bytes: u64,
+    access_seq: u64,
+}
+
+impl LogWriterState {
+    fn new(max_handles: usize, max_file_bytes: u64) -> Self {
+        Self {
+            handles: HashMap::new(),
+            max_handles: max_handles.max(1),
+            max_file_bytes: max_file_bytes.max(1),
+            access_seq: 0,
+        }
+    }
+
+    fn write_workspace_line(&mut self, path: &Path, line: &[u8]) {
+        if let Some(existing_bytes) = self.handles.get(path).map(|h| h.bytes_written)
+            && existing_bytes >= self.max_file_bytes
+        {
+            self.handles.remove(path);
+            rotate_workspace_log_file(path);
+        }
+
+        if !self.handles.contains_key(path) {
+            if self.handles.len() >= self.max_handles {
+                let oldest = self
+                    .handles
+                    .iter()
+                    .min_by_key(|(_, h)| h.last_used)
+                    .map(|(k, _)| k.clone());
+                if let Some(evict_path) = oldest {
+                    self.handles.remove(&evict_path);
+                }
+            }
+            let Some(cached) = self.open_workspace_file(path) else {
+                return;
+            };
+            self.handles.insert(path.to_path_buf(), cached);
+        }
+
+        self.access_seq = self.access_seq.wrapping_add(1);
+        let seq = self.access_seq;
+        let write_err = match self.handles.get_mut(path) {
+            Some(entry) => match entry.file.write_all(line) {
+                Ok(()) => {
+                    entry.bytes_written = entry.bytes_written.saturating_add(line.len() as u64);
+                    entry.last_used = seq;
+                    None
+                }
+                Err(e) => Some(e),
+            },
+            None => None,
+        };
+        if let Some(e) = write_err {
+            eprintln!("failed to write workspace log {}: {e}", path.display());
+            self.handles.remove(path);
+        }
+    }
+
+    fn open_workspace_file(&self, path: &Path) -> Option<CachedLogFile> {
+        if let Some(parent) = path.parent()
+            && let Err(e) = fs::create_dir_all(parent)
+        {
+            eprintln!(
+                "failed to create workspace log directory {}: {e}",
+                parent.display()
+            );
+            return None;
+        }
+        if let Ok(meta) = fs::metadata(path)
+            && meta.len() >= self.max_file_bytes
+        {
+            rotate_workspace_log_file(path);
+        }
+        let file = match OpenOptions::new().create(true).append(true).open(path) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("failed to open workspace log {}: {e}", path.display());
+                return None;
+            }
+        };
+        let bytes_written = match file.metadata() {
+            Ok(meta) => meta.len(),
+            Err(_) => 0,
+        };
+        Some(CachedLogFile {
+            file,
+            bytes_written,
+            last_used: self.access_seq,
+        })
+    }
+
+    fn flush_all(&mut self) {
+        let mut failed_paths = Vec::new();
+        for (path, entry) in &mut self.handles {
+            if let Err(e) = entry.file.flush() {
+                eprintln!("failed to flush workspace log {}: {e}", path.display());
+                failed_paths.push(path.clone());
+            }
+        }
+        for path in failed_paths {
+            self.handles.remove(&path);
+        }
+    }
+}
+
+fn rotate_workspace_log_file(path: &Path) {
+    let backup = path.with_extension("jsonl.1");
+    if let Err(e) = fs::rename(path, &backup) {
+        eprintln!("failed to rotate workspace log {}: {e}", path.display());
+    }
+}
+
+fn run_log_writer_loop(rx: Receiver<LogCmd>, mut state: LogWriterState) {
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            LogCmd::Stderr(line) => {
+                let stderr = std::io::stderr();
+                let mut lock = stderr.lock();
+                // stderr writes are best-effort so a broken pipe does not stop the server.
+                if lock.write_all(line.as_bytes()).is_err() {
+                    /* broken stderr pipe must not terminate server */
+                }
+            }
+            LogCmd::WorkspaceFile { path, line } => {
+                state.write_workspace_line(&path, line.as_bytes());
+            }
+            LogCmd::Flush(ack) => {
+                state.flush_all();
+                let stderr = std::io::stderr();
+                let mut lock = stderr.lock();
+                if lock.flush().is_err() { /* broken stderr pipe must not terminate server */ }
+                if ack.send(()).is_err() { /* caller stopped waiting before flush completed */ }
+            }
+        }
+    }
+    state.flush_all();
+}
+
+struct LogWriterHandle {
+    tx: Option<SyncSender<LogCmd>>,
+    join: Option<JoinHandle<()>>,
+}
+
+fn spawn_log_writer() -> Option<LogWriterHandle> {
+    let (tx, rx) = mpsc::sync_channel::<LogCmd>(LOG_CHANNEL_CAPACITY);
+    let state = LogWriterState::new(MAX_OPEN_WS_LOG_HANDLES, MAX_WS_LOG_BYTES);
+    match std::thread::Builder::new()
+        .name("mcp-log-writer".to_string())
+        .spawn(move || run_log_writer_loop(rx, state))
+    {
+        Ok(join) => Some(LogWriterHandle {
+            tx: Some(tx),
+            join: Some(join),
+        }),
+        Err(e) => {
+            eprintln!("warning: failed to spawn async log writer thread: {e}");
+            None
+        }
+    }
+}
+
 pub struct Logger {
-    mutex: Mutex<()>,
+    writer: Mutex<Option<LogWriterHandle>>,
+    dropped_logs: AtomicU64,
     ring: Mutex<VecDeque<LogEntry>>,
     workspace_rings: Mutex<HashMap<String, VecDeque<LogEntry>>>,
     logs_dir: Mutex<Option<PathBuf>>,
@@ -271,15 +460,97 @@ pub struct Logger {
     min: Level,
 }
 
+impl Drop for Logger {
+    fn drop(&mut self) {
+        let handle = {
+            let mut guard = mcp_studio_core::lock(&self.writer);
+            guard.take()
+        };
+        if let Some(mut h) = handle {
+            drop(h.tx.take());
+            if let Some(join) = h.join.take()
+                && join.join().is_err()
+            {
+                eprintln!("warning: async log writer thread panicked during shutdown");
+            }
+        }
+    }
+}
+
 impl Logger {
     pub fn new(min: Level) -> Logger {
         Logger {
-            mutex: Mutex::new(()),
+            writer: Mutex::new(None),
+            dropped_logs: AtomicU64::new(0),
             ring: Mutex::new(VecDeque::with_capacity(MAX_LOG_RING)),
             workspace_rings: Mutex::new(HashMap::new()),
             logs_dir: Mutex::new(None),
             on_workspace_log: Mutex::new(None),
             min,
+        }
+    }
+
+    /// Total log writes dropped because the bounded writer channel was full or unavailable (`T-PERF.1.4`).
+    pub fn dropped_logs(&self) -> u64 {
+        self.dropped_logs.load(Ordering::Relaxed)
+    }
+
+    fn enqueue(&self, cmd: LogCmd) {
+        let tx_opt = {
+            let mut guard = mcp_studio_core::lock(&self.writer);
+            if guard.is_none() {
+                *guard = spawn_log_writer();
+            }
+            guard.as_ref().and_then(|h| h.tx.clone())
+        };
+        let Some(tx) = tx_opt else {
+            self.dropped_logs.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        match tx.try_send(cmd) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                self.dropped_logs.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Flush all queued log lines to stderr and disk within a bounded wait.
+    pub fn flush(&self) {
+        self.flush_timeout(LOG_FLUSH_TIMEOUT);
+    }
+
+    fn flush_timeout(&self, timeout: Duration) {
+        let tx_opt = {
+            let guard = mcp_studio_core::lock(&self.writer);
+            guard.as_ref().and_then(|h| h.tx.clone())
+        };
+        let Some(tx) = tx_opt else {
+            return;
+        };
+        let deadline = Instant::now() + timeout;
+        let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
+        let mut pending = Some(LogCmd::Flush(ack_tx));
+        while let Some(cmd) = pending.take() {
+            match tx.try_send(cmd) {
+                Ok(()) => break,
+                Err(TrySendError::Full(returned)) => {
+                    if Instant::now() >= deadline {
+                        eprintln!("warning: log flush timed out while channel was full");
+                        return;
+                    }
+                    pending = Some(returned);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    eprintln!("warning: async log writer disconnected before flush");
+                    return;
+                }
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if ack_rx.recv_timeout(remaining).is_err() {
+            eprintln!("warning: async log flush acknowledgment timed out or disconnected");
         }
     }
 
@@ -348,29 +619,31 @@ impl Logger {
 
         if out.len() < limit
             && let Some(path) = self.workspace_log_path(workspace_id)
-            && let Ok(content) = fs::read_to_string(&path)
         {
-            let seen_min_ts = out.last().map(|e| e.ts_ms);
-            let mut from_disk = Vec::new();
-            for line in content.lines().rev() {
-                if let Some(entry) = parse_persisted_entry(line) {
-                    if min_level.is_some_and(|m| entry.level < m) {
-                        continue;
-                    }
-                    if seen_min_ts.is_some_and(|min_ts| entry.ts_ms >= min_ts)
-                        && out
-                            .iter()
-                            .any(|e| e.ts_ms == entry.ts_ms && e.msg == entry.msg)
-                    {
-                        continue;
-                    }
-                    from_disk.push(entry);
-                    if out.len() + from_disk.len() >= limit {
-                        break;
+            self.flush();
+            if let Ok(content) = fs::read_to_string(&path) {
+                let seen_min_ts = out.last().map(|e| e.ts_ms);
+                let mut from_disk = Vec::new();
+                for line in content.lines().rev() {
+                    if let Some(entry) = parse_persisted_entry(line) {
+                        if min_level.is_some_and(|m| entry.level < m) {
+                            continue;
+                        }
+                        if seen_min_ts.is_some_and(|min_ts| entry.ts_ms >= min_ts)
+                            && out
+                                .iter()
+                                .any(|e| e.ts_ms == entry.ts_ms && e.msg == entry.msg)
+                        {
+                            continue;
+                        }
+                        from_disk.push(entry);
+                        if out.len() + from_disk.len() >= limit {
+                            break;
+                        }
                     }
                 }
+                out.extend(from_disk);
             }
-            out.extend(from_disk);
         }
 
         out
@@ -407,8 +680,10 @@ impl Logger {
                 ring.push_back(entry.clone());
             }
             if let Some(path) = self.workspace_log_path(&ws_id) {
-                let _guard = mcp_studio_core::lock(&self.mutex);
-                append_workspace_log_file(&path, redacted_line.as_bytes());
+                self.enqueue(LogCmd::WorkspaceFile {
+                    path,
+                    line: redacted_line,
+                });
             }
             let hook = mcp_studio_core::lock(&self.on_workspace_log).clone();
             if let Some(cb) = hook {
@@ -425,12 +700,7 @@ impl Logger {
                 ring.push_back(entry);
             }
 
-            let _guard = mcp_studio_core::lock(&self.mutex);
-            let stderr = std::io::stderr();
-            let mut lock = stderr.lock();
-            // stderr writes are best-effort so a broken pipe does not stop the server.
-            if lock.write_all(out.as_bytes()).is_err() { /* broken stderr pipe must not terminate server */
-            }
+            self.enqueue(LogCmd::Stderr(out));
         }
     }
 
@@ -625,36 +895,6 @@ fn sanitize_ws_filename(workspace_id: &str) -> String {
 
 fn workspace_log_file_path(dir: &Path, workspace_id: &str) -> PathBuf {
     dir.join(format!("{}.jsonl", sanitize_ws_filename(workspace_id)))
-}
-
-fn append_workspace_log_file(path: &Path, line: &[u8]) {
-    if let Some(parent) = path.parent()
-        && let Err(e) = fs::create_dir_all(parent)
-    {
-        eprintln!(
-            "failed to create workspace log directory {}: {e}",
-            parent.display()
-        );
-        return;
-    }
-    if let Ok(meta) = fs::metadata(path)
-        && meta.len() >= MAX_WS_LOG_BYTES
-    {
-        let backup = path.with_extension("jsonl.1");
-        if let Err(e) = fs::rename(path, &backup) {
-            eprintln!("failed to rotate workspace log {}: {e}", path.display());
-        }
-    }
-    match OpenOptions::new().create(true).append(true).open(path) {
-        Ok(mut file) => {
-            if let Err(e) = file.write_all(line) {
-                eprintln!("failed to write workspace log {}: {e}", path.display());
-            }
-        }
-        Err(e) => {
-            eprintln!("failed to open workspace log {}: {e}", path.display());
-        }
-    }
 }
 
 fn parse_persisted_entry(line: &str) -> Option<LogEntry> {
@@ -920,5 +1160,129 @@ mod tests {
         let surviving = logger.recent_for_workspace("ws-log-reclaim", None, 500);
         assert!(!surviving.is_empty());
         assert!(surviving.iter().all(|e| e.level >= Level::Warn));
+    }
+
+    #[test]
+    fn t_perf_1_4_writer_lru_eviction_and_rotation() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcp-studio-log-lru-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut writer = LogWriterState::new(2, 64);
+        let p1 = dir.join("ws-1.jsonl");
+        let p2 = dir.join("ws-2.jsonl");
+        let p3 = dir.join("ws-3.jsonl");
+
+        writer.write_workspace_line(
+            &p1,
+            b"11111111111111111111111111111111
+",
+        );
+        writer.write_workspace_line(
+            &p2,
+            b"22222222222222222222222222222222
+",
+        );
+        // Access p1 again so p2 becomes the LRU handle when p3 opens.
+        writer.write_workspace_line(
+            &p1,
+            b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+",
+        );
+        writer.write_workspace_line(
+            &p3,
+            b"33333333333333333333333333333333
+",
+        );
+        writer.flush_all();
+
+        assert_eq!(writer.handles.len(), 2);
+        assert!(writer.handles.contains_key(&p1));
+        assert!(writer.handles.contains_key(&p3));
+        assert!(!writer.handles.contains_key(&p2));
+
+        // p1 already wrote 66 bytes >= 64, so the next write rotates p1 to .jsonl.1.
+        writer.write_workspace_line(
+            &p1,
+            b"after-rotate
+",
+        );
+        writer.flush_all();
+        let backup = p1.with_extension("jsonl.1");
+        assert!(backup.exists());
+        assert_eq!(
+            fs::read_to_string(&p1).unwrap(),
+            "after-rotate
+"
+        );
+        assert!(
+            fs::read_to_string(&backup)
+                .unwrap()
+                .contains("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t_perf_1_4_bounded_channel_counts_dropped_logs_and_flushes() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcp-studio-log-drop-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let (tx, rx) = mpsc::sync_channel::<LogCmd>(2);
+        let logger = Logger {
+            writer: Mutex::new(Some(LogWriterHandle {
+                tx: Some(tx),
+                join: None,
+            })),
+            dropped_logs: AtomicU64::new(0),
+            ring: Mutex::new(VecDeque::with_capacity(MAX_LOG_RING)),
+            workspace_rings: Mutex::new(HashMap::new()),
+            logs_dir: Mutex::new(Some(dir.clone())),
+            on_workspace_log: Mutex::new(None),
+            min: Level::Error,
+        };
+
+        // 5 workspace log events into a capacity-2 channel -> 2 queued, 3 dropped.
+        for i in 0..5 {
+            logger.warn(
+                &format!("msg-{i}"),
+                &[
+                    field("workspace_id", "ws-drop"),
+                    field("api_key", "secret-should-redact"),
+                ],
+            );
+        }
+        assert_eq!(logger.dropped_logs(), 3);
+
+        // Drain via real writer loop and confirm redaction survived async queueing.
+        drop(mcp_studio_core::lock(&logger.writer).take());
+        let state = LogWriterState::new(MAX_OPEN_WS_LOG_HANDLES, MAX_WS_LOG_BYTES);
+        run_log_writer_loop(rx, state);
+
+        let written = fs::read_to_string(dir.join("ws-drop.jsonl")).unwrap();
+        assert_eq!(written.lines().count(), 2);
+        assert!(!written.contains("secret-should-redact"));
+        assert!(written.contains("[REDACTED]"));
+
+        // Verify real spawned writer + flush() writes workspace logs synchronously on demand.
+        let async_logger = Logger::new(Level::Error);
+        async_logger.set_logs_dir(dir.clone());
+        async_logger.warn("flushed-line", &[field("workspace_id", "ws-flush")]);
+        async_logger.flush();
+        let flushed = fs::read_to_string(dir.join("ws-flush.jsonl")).unwrap();
+        assert!(flushed.contains("flushed-line"));
+        assert_eq!(async_logger.dropped_logs(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
