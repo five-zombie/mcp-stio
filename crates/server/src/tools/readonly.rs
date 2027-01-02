@@ -71,7 +71,8 @@ impl ToolRuntime {
             &existing_mtimes,
             allow_full_scan,
             yield_between_files,
-        );
+        )
+        .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
         let sym_epoch = self.symbol_count_epoch();
         let res = {
             let conn = mcp_studio_core::lock(&self.db);
@@ -133,9 +134,8 @@ impl ToolRuntime {
             )
         })
         .await
-        .map_err(|e| {
-            ToolFailure::new("internal_error", format!("symbol index task failed: {e}"))
-        })?;
+        .map_err(|e| ToolFailure::new("internal_error", format!("symbol index task failed: {e}")))?
+        .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
 
         if yield_between_files {
             tokio::task::yield_now().await;
@@ -186,7 +186,8 @@ impl ToolRuntime {
             &proj_dir,
             &ignored,
             respect_gitignore,
-        );
+        )
+        .map_err(|e| ToolFailure::new("io_error", format!("failed to read .gitignore: {e}")))?;
         Ok((proj_dir, exclusions))
     }
 

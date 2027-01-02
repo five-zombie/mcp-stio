@@ -234,10 +234,15 @@ pub fn resolve_safe_path(
 }
 
 /// Load non-comment, non-negated patterns from `<project_root>/.gitignore` (AUD-17).
-pub fn load_gitignore_patterns(project_root: &Path) -> Vec<String> {
+///
+/// Missing `.gitignore` (`ErrorKind::NotFound`) returns `Ok(Vec::new())`; all other I/O
+/// errors are propagated so callers fail closed instead of dropping exclusions silently.
+pub fn load_gitignore_patterns(project_root: &Path) -> std::io::Result<Vec<String>> {
     let gitignore_path = project_root.join(".gitignore");
-    let Ok(raw) = std::fs::read_to_string(gitignore_path) else {
-        return Vec::new();
+    let raw = match std::fs::read_to_string(gitignore_path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
     };
     let mut out = Vec::new();
     for line in raw.lines() {
@@ -250,7 +255,7 @@ pub fn load_gitignore_patterns(project_root: &Path) -> Vec<String> {
             out.push(cleaned.to_string());
         }
     }
-    out
+    Ok(out)
 }
 
 /// Parse workspace `ignored_paths_json` into ignore patterns.
@@ -266,24 +271,27 @@ pub fn parse_ignored_paths_json(raw: &str) -> Result<Vec<String>, serde_json::Er
 }
 
 /// Merge workspace `ignored_paths` with optional `.gitignore` patterns (deduplicated).
+///
+/// Propagates I/O errors from reading `.gitignore` (other than `NotFound`) so callers
+/// fail closed instead of silently dropping path exclusions.
 pub fn effective_read_exclusions(
     project_root: &Path,
     ignored_paths: &[String],
     respect_gitignore: bool,
-) -> Vec<String> {
+) -> std::io::Result<Vec<String>> {
     let mut out: Vec<String> = ignored_paths
         .iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
     if respect_gitignore {
-        for p in load_gitignore_patterns(project_root) {
+        for p in load_gitignore_patterns(project_root)? {
             if !out.iter().any(|existing| existing == &p) {
                 out.push(p);
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Check whether `rel_norm` (`/` separator) matches any `ignored_paths` pattern.

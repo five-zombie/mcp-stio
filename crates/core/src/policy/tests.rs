@@ -934,3 +934,46 @@ fn t44_3_session_guard_exempts_bounded_commit_parity_retries_and_human_review() 
     assert_eq!(tripped.code, "agent_loop_detected");
     assert_eq!(tripped.reason, SessionGuardReason::ConsecutiveErrors);
 }
+
+#[test]
+fn t_f46c_3_load_gitignore_patterns_distinguishes_not_found_from_io_error() {
+    let dir = temp_dir("gitignore-io");
+
+    // 1. Missing .gitignore is valid and returns empty patterns.
+    assert_eq!(load_gitignore_patterns(&dir).unwrap(), Vec::<String>::new());
+    assert_eq!(
+        effective_read_exclusions(&dir, &["custom/".to_string()], true).unwrap(),
+        vec!["custom/".to_string()]
+    );
+
+    // 2. Regular .gitignore parses non-comment, non-negated entries and deduplicates.
+    let valid_dir = temp_dir("gitignore-valid");
+    std::fs::write(
+        valid_dir.join(".gitignore"),
+        "# comment\n!keep.log\n./dist/\nnode_modules\n\n",
+    )
+    .unwrap();
+    assert_eq!(
+        load_gitignore_patterns(&valid_dir).unwrap(),
+        vec!["dist".to_string(), "node_modules".to_string()]
+    );
+    assert_eq!(
+        effective_read_exclusions(&valid_dir, &["dist".to_string()], true).unwrap(),
+        vec!["dist".to_string(), "node_modules".to_string()]
+    );
+
+    // 3. Directory at .gitignore triggers a non-NotFound I/O error (propagated fail-closed).
+    let bad_dir = temp_dir("gitignore-is-dir");
+    std::fs::create_dir(bad_dir.join(".gitignore")).unwrap();
+    let err = load_gitignore_patterns(&bad_dir).unwrap_err();
+    assert_ne!(err.kind(), std::io::ErrorKind::NotFound);
+    assert!(effective_read_exclusions(&bad_dir, &[], true).is_err());
+    assert_eq!(
+        effective_read_exclusions(&bad_dir, &["explicit".to_string()], false).unwrap(),
+        vec!["explicit".to_string()]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&valid_dir);
+    let _ = std::fs::remove_dir_all(&bad_dir);
+}

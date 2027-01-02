@@ -352,7 +352,7 @@ pub fn prepare_workspace_index_delta(
     project_dir: &Path,
     ignored_paths: &[String],
     existing_mtimes: &HashMap<String, i64>,
-) -> WorkspaceIndexDelta {
+) -> Result<WorkspaceIndexDelta, DbError> {
     prepare_workspace_index_delta_cooperative(
         project_dir,
         ignored_paths,
@@ -372,8 +372,9 @@ pub fn prepare_workspace_index_delta_cooperative(
     existing_mtimes: &HashMap<String, i64>,
     allow_full_scan: bool,
     yield_between_files: bool,
-) -> WorkspaceIndexDelta {
-    let exclusions = effective_read_exclusions(project_dir, ignored_paths, true);
+) -> Result<WorkspaceIndexDelta, DbError> {
+    let exclusions = effective_read_exclusions(project_dir, ignored_paths, true)
+        .map_err(|e| DbError::Sql(format!("failed to read .gitignore exclusions: {e}")))?;
     let mut disk_files = Vec::new();
     if project_dir.is_dir() {
         if allow_full_scan {
@@ -435,11 +436,11 @@ pub fn prepare_workspace_index_delta_cooperative(
         .collect();
     to_remove.sort();
 
-    WorkspaceIndexDelta {
+    Ok(WorkspaceIndexDelta {
         files_scanned: disk_files.len(),
         to_upsert,
         to_remove,
-    }
+    })
 }
 
 /// Phase 3 (brief DB write): apply a pre-computed `WorkspaceIndexDelta` into SQLite.
@@ -568,7 +569,7 @@ pub fn sync_workspace_index(
     now_ms: i64,
 ) -> Result<IndexSyncStats, DbError> {
     let indexed_map = list_indexed_mtimes(conn, workspace_id)?;
-    let delta = prepare_workspace_index_delta(project_dir, ignored_paths, &indexed_map);
+    let delta = prepare_workspace_index_delta(project_dir, ignored_paths, &indexed_map)?;
     apply_workspace_index_delta(conn, workspace_id, &delta, now_ms)
 }
 
@@ -1004,7 +1005,8 @@ pub fn extra() {}
         existing.insert("src/a.rs".to_string(), 1);
         existing.insert("src/gone.rs".to_string(), 1);
 
-        let delta = prepare_workspace_index_delta_cooperative(&proj, &[], &existing, false, true);
+        let delta =
+            prepare_workspace_index_delta_cooperative(&proj, &[], &existing, false, true).unwrap();
         assert_eq!(delta.files_scanned, 1);
         assert_eq!(delta.to_upsert.len(), 1);
         assert_eq!(delta.to_upsert[0].rel_path, "src/a.rs");
