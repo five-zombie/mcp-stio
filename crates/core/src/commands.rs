@@ -627,7 +627,9 @@ fn run_supervised_worker(ctx: SupervisedWorkerCtx) {
         match child.try_wait() {
             Ok(Some(st)) => {
                 if stop_flag.load(Ordering::SeqCst) {
-                    signal_process_group(pid, true);
+                    // Leader is already reaped by `try_wait`; avoid signaling `-pid` to
+                    // prevent hitting a reused PID/PGID. `kill()` already sent SIGTERM
+                    // to the group while the leader was still live.
                     final_status = CommandRunStatus::Stopped;
                     final_err = Some("stopped".into());
                 } else {
@@ -785,22 +787,39 @@ fn signal_process_group(pid: u32, _force: bool) -> bool {
 }
 
 fn terminate_process_group(child: &mut Child, pid: u32) {
-    if !signal_process_group(pid, false) {
+    terminate_process_group_with(
+        child,
+        pid,
+        Duration::from_millis(KILL_GRACE_MS),
+        signal_process_group,
+    );
+}
+
+fn terminate_process_group_with(
+    child: &mut Child,
+    pid: u32,
+    grace: Duration,
+    mut signal_group: impl FnMut(u32, bool) -> bool,
+) {
+    if !signal_group(pid, false) {
         crate::terminate_child(child);
         return;
     }
-    let deadline = std::time::Instant::now() + Duration::from_millis(KILL_GRACE_MS);
+    let deadline = std::time::Instant::now() + grace;
     while std::time::Instant::now() < deadline {
         match child.try_wait() {
             Ok(Some(_)) => {
-                signal_process_group(pid, true);
+                // Do not signal `-pid` after reaping the leader: the kernel may
+                // immediately reuse `pid` for an unrelated process group. Group
+                // members already received SIGTERM above while the leader existed.
                 return;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(25)),
             Err(_) => break,
         }
     }
-    signal_process_group(pid, true);
+    // Leader is still unreaped, so `pid` cannot be recycled while escalating to SIGKILL.
+    signal_group(pid, true);
     crate::terminate_child(child);
 }
 
@@ -917,5 +936,60 @@ mod tests {
         out.extend_from_slice(a);
         out.extend_from_slice(b);
         assert!(out.ends_with(marker));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn t_f46c_1_terminate_process_group_skips_force_kill_after_reap_and_escalates_on_timeout() {
+        // 1. Normal exit path: SIGTERM terminates the group leader; SIGKILL must NOT be sent
+        // after `child.try_wait()` reaps the leader.
+        let mut normal_cmd = build_shell_command("sleep 30");
+        configure_process_group(&mut normal_cmd);
+        let mut normal_child = normal_cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let normal_pid = normal_child.id();
+        let mut normal_signals = Vec::new();
+        terminate_process_group_with(
+            &mut normal_child,
+            normal_pid,
+            Duration::from_millis(KILL_GRACE_MS),
+            |p, force| {
+                normal_signals.push((p, force));
+                signal_process_group(p, force)
+            },
+        );
+        assert_eq!(normal_signals, vec![(normal_pid, false)]);
+        assert!(normal_child.try_wait().unwrap().is_some());
+
+        // 2. Force-kill path: leader ignores SIGTERM past the grace window, so SIGKILL runs
+        // before the final reap.
+        let mut stubborn_cmd = build_shell_command("trap '' TERM; while true; do sleep 5; done");
+        configure_process_group(&mut stubborn_cmd);
+        let mut stubborn_child = stubborn_cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stubborn_pid = stubborn_child.id();
+        let mut stubborn_signals = Vec::new();
+        terminate_process_group_with(
+            &mut stubborn_child,
+            stubborn_pid,
+            Duration::from_millis(150),
+            |p, force| {
+                stubborn_signals.push((p, force));
+                signal_process_group(p, force)
+            },
+        );
+        assert_eq!(
+            stubborn_signals,
+            vec![(stubborn_pid, false), (stubborn_pid, true)]
+        );
+        assert!(stubborn_child.try_wait().unwrap().is_some());
     }
 }
