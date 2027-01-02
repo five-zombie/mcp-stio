@@ -311,11 +311,11 @@ All workspace tests (`ast-engine`, `core`, `storage`, `server`: unit, integratio
 crates/
   ast-engine/    tree-sitter (Rust) parser, semantic contract hashing, & LSP/tree-sitter resolver
   core/          queue, sessions, tickets, plans, virtual editor, policy, CORS, proxy, background jobs
-  storage/       bundled SQLite, migrations 0001–0082, AEAD secrets, accounts, workspaces, plans, tickets, mcp_sessions, tunnels, upstreams
+  storage/       bundled SQLite, migrations 0001–0083, AEAD secrets, accounts, workspaces, plans, tickets, mcp_sessions, tunnels, upstreams
   server/        `mcp-studio` binary: CLI, HTTP/MCP listener, OAuth 2.1 + DCR, control plane API, git/gh ops, embedded dashboard assets
 docs/
   operator-guide.md   installation, backup/restore, upgrade, and troubleshooting guide
-.knowledges/          complete project knowledge base (PRD, architecture, data model, threat model, decisions D1–D36, features, roadmap)
+.knowledges/          complete project knowledge base (PRD, architecture, data model, threat model, decisions D1–D58, features, roadmap)
 ```
 
 ---
@@ -324,5 +324,5 @@ docs/
 
 - Operator & production guide: [`docs/operator-guide.md`](./docs/operator-guide.md)
 - Full knowledge base: [`.knowledges/README.md`](./.knowledges/README.md)
-- Roadmap & pre-release audit: [`.knowledges/roadmap/roadmap.md`](./.knowledges/roadmap/roadmap.md), [`.knowledges/roadmap/audit-roadmap.md`](./.knowledges/roadmap/audit-roadmap.md)
+- Current status & backlog: [`.knowledges/CURRENT.md`](./.knowledges/CURRENT.md), [`.knowledges/roadmap/backlog.md`](./.knowledges/roadmap/backlog.md)
 - Coding rules & audit: [`.knowledges/coding-rules.md`](./.knowledges/coding-rules.md), [`audit.md`](./audit.md)
