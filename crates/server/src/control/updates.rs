@@ -1114,6 +1114,8 @@ fn build_updater_client(state: &SharedState) -> Result<UpdaterClient, ApiError> 
             .map_err(map_updater_error);
         }
     }
+    // Runtime builds always use default updater endpoints; `state` is only read in the test hook above.
+    #[cfg(not(test))]
     let _ = state;
     UpdaterClient::from_defaults(None, None).map_err(map_updater_error)
 }

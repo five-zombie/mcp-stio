@@ -453,14 +453,19 @@ pub fn format_bytes_in_memory_for_path(
         return bytes.to_vec();
     };
 
-    let Ok(mut child) = Command::new(bin)
+    let mut child = match Command::new(bin)
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-    else {
-        return bytes.to_vec();
+    {
+        Ok(child) => child,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return bytes.to_vec(),
+        Err(err) => {
+            eprintln!("mcp-studio-core: failed to spawn formatter '{bin}': {err}");
+            return bytes.to_vec();
+        }
     };
 
     if let Some(mut stdin) = child.stdin.take()

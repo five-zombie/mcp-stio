@@ -585,7 +585,10 @@ impl ToolRuntime {
                 repo::release_ticket_locks(conn, workspace_id, &tid).map_err(fail)?;
                 Ok(json!({ "ticket_id": t.id, "state": t.state }))
             }
-            "ticket.update" => unreachable!("handled prior to db lock"),
+            "ticket.update" => Err(ToolFailure::new(
+                "internal_error",
+                "ticket.update must be dispatched prior to acquiring the database lock",
+            )),
             "ticket.list" => {
                 let state = arg("state");
                 let list =
