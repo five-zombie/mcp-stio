@@ -1380,13 +1380,14 @@ fn display_version(raw: &str) -> String {
 
 fn format_short_date(published_at: &str) -> &str {
     let trimmed = published_at.trim();
-    if trimmed.len() >= 10 {
-        &trimmed[..10]
-    } else if trimmed.is_empty() {
-        "-"
-    } else {
-        trimmed
+    if trimmed.is_empty() {
+        return "-";
     }
+    trimmed
+        .char_indices()
+        .nth(10)
+        .and_then(|(end, _)| trimmed.get(..end))
+        .unwrap_or(trimmed)
 }
 
 fn direction_label(dir: DiffDirection) -> &'static str {
@@ -1829,5 +1830,17 @@ mod tests {
         assert!(fs::read_to_string(&exe).unwrap().contains("v0.2.5"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t_f46c_2_format_short_date_is_utf8_safe() {
+        assert_eq!(format_short_date("2026-12-27T12:00:00Z"), "2026-12-27");
+        assert_eq!(format_short_date("  2026-12-27  "), "2026-12-27");
+        assert_eq!(format_short_date("   "), "-");
+        assert_eq!(format_short_date("2026-12"), "2026-12");
+        assert_eq!(format_short_date("€€€€€"), "€€€€€");
+        assert_eq!(format_short_date("€€€€€€€€€€€"), "€€€€€€€€€€");
+        assert_eq!(format_short_date("2026-12-🎉1234"), "2026-12-🎉1");
+        assert_eq!(format_short_date("🎉🎉🎉"), "🎉🎉🎉");
     }
 }
